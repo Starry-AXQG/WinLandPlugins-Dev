@@ -70,6 +70,9 @@ public sealed partial class LyricsService : IDisposable
     public bool TryGetCachedLines(string title, string artist, out List<LyricLine>? lines)
         => _cache.TryGetValue(BuildCacheKey(title, artist), out lines);
 
+    /// <summary>清空歌词缓存（切换「允许尝试联网搜取歌词」后重新按新规则匹配）。</summary>
+    public void ClearCache() => _cache.Clear();
+
     /// <summary>后台拉取歌词并在完成后回调 onLoaded（支持精确本地文件路径、PotPlayer 本地歌词、网易云精准 songId 及校验式在线匹配）。</summary>
     public void EnsureLyricsAsync(
         string title,
@@ -78,9 +81,14 @@ public sealed partial class LyricsService : IDisposable
         Action onLoaded,
         string? neteaseSongId = null,
         string? sourceAppId = null,
-        string? localFilePath = null)
+        string? localFilePath = null,
+        bool allowOnlineSearch = false)
     {
         if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(localFilePath)) return;
+        // 联网按标题搜词：仅在用户开启「允许尝试联网搜取歌词」或来源为网易云适配时执行，避免浏览器视频标题误配歌曲歌词
+        bool searchByTitle = allowOnlineSearch ||
+                             (!string.IsNullOrWhiteSpace(sourceAppId) &&
+                              sourceAppId.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase));
         var key = BuildCacheKey(title, artist, localFilePath);
         if (_cache.ContainsKey(key)) return;
         if (!_inFlight.TryAdd(key, 0)) return;
@@ -119,8 +127,8 @@ public sealed partial class LyricsService : IDisposable
                     parsed = await FetchBundleFromNetEaseByIdAsync(neteaseSongId).ConfigureAwait(false);
                 }
 
-                // 3) 清洗歌名/歌手后进行带时长与标题校验的在线匹配
-                if (parsed is null || parsed.Count == 0)
+                // 3) 清洗歌名/歌手后进行带时长与标题校验的在线匹配（受「允许尝试联网搜取歌词」开关约束）
+                if ((parsed is null || parsed.Count == 0) && searchByTitle)
                 {
                     var (cleanTitle, cleanArtist) = NormalizeTitleAndArtist(title, artist);
                     parsed = await FetchBundleFromNetEaseAsync(cleanTitle, cleanArtist, duration).ConfigureAwait(false);

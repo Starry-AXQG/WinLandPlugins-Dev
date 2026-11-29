@@ -284,8 +284,7 @@ public sealed class MediaSessionService : IDisposable
             {
                 try
                 {
-                    _audioService.RequestRefreshMixer();
-                    var mixerSessions = _audioService.GetVolumeMixerSessions();
+                    var mixerSessions = await _audioService.GetFreshVolumeMixerSessionsAsync().ConfigureAwait(false);
                     foreach (var ms in mixerSessions)
                     {
                         if (!FallbackPlayerProcesses.Contains(ms.ProcessName, StringComparer.OrdinalIgnoreCase))
@@ -818,7 +817,7 @@ public sealed class MediaSessionService : IDisposable
         // 1) 网易云音乐专属 elog + playingList 深度解析（支持精准播放/暂停状态、真实封面、真实时长与 Seek 同步）
         if (ms.ProcessName.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase))
         {
-            var elogSnap = _netEaseElog.PollSnapshot(ms.IsGeneratingSound, rawTitle);
+            var elogSnap = _netEaseElog.PollSnapshot(ms.IsActive, ms.IsGeneratingSound, rawTitle);
             if (elogSnap is not null)
             {
                 return new MediaInstanceInfo

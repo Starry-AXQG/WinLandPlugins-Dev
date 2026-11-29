@@ -58,6 +58,7 @@ public sealed partial class NetEaseElogService : IDisposable
     private readonly HttpClient _http;
     private readonly ConcurrentDictionary<string, byte[]?> _coverCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _coverInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _coverFailCooldown = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TrackMeta> _playingListMap = new(StringComparer.OrdinalIgnoreCase);
 
     private string? _elogPath;
@@ -67,10 +68,14 @@ public sealed partial class NetEaseElogService : IDisposable
     private byte[] _carry = [];
     private bool _bootstrapped;
 
-    // 播放状态机
+    // 播放状态机（以 elog 明确状态为准；仅在尚未读到任何明确状态事件时用持续发声做只读兜底）
     private string _songId = "";
     private TrackMeta? _track;
     private bool _isPlaying;
+    private bool _hasExplicitState;
+    private bool? _optimisticIsPlaying;
+    private DateTimeOffset _optimisticUntilUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset? _continuousSoundSinceUtc;
     private double _pausedPositionSec;
     private DateTimeOffset _playingAnchorUtc = DateTimeOffset.UtcNow;
     private DateTimeOffset _lastEventUtc = DateTimeOffset.UtcNow;
@@ -105,7 +110,10 @@ public sealed partial class NetEaseElogService : IDisposable
     }
 
     /// <summary>轮询增量日志并返回当前网易云快照。若网易云未运行或无日志则返回 null。</summary>
-    public NetEaseTrackSnapshot? PollSnapshot(bool audioSessionGeneratingSound, string? windowTitleFallback)
+    public NetEaseTrackSnapshot? PollSnapshot(
+        bool audioSessionActive,
+        bool audioSessionGeneratingSound,
+        string? windowTitleFallback)
     {
         EnsurePaths();
         RefreshPlayingListIfNeeded();
@@ -151,19 +159,52 @@ public sealed partial class NetEaseElogService : IDisposable
         }
 
         var now = DateTimeOffset.UtcNow;
-        // 播放态判定：elog 的 native播放state 与 CoreAudio 实际发声状态结合
-        // 若 elog 最近 2.5 秒内刚切了状态，优先信 elog；否则若音频会话明确正在发声，自动修正为播放态
-        bool isPlaying = _isPlaying;
-        if ((now - _lastEventUtc).TotalSeconds > 2.0 && audioSessionGeneratingSound && !isPlaying)
+
+        // 跟踪音频会话连续发声时长（仅在会话 Active 且有实际峰值时计时，一旦中断立即归零）
+        if (audioSessionActive && audioSessionGeneratingSound)
         {
-            isPlaying = true;
-            _isPlaying = true;
-            _playingAnchorUtc = now - TimeSpan.FromSeconds(_pausedPositionSec);
+            _continuousSoundSinceUtc ??= now;
+        }
+        else
+        {
+            _continuousSoundSinceUtc = null;
         }
 
-        double posSec = isPlaying
-            ? Math.Max(0, (now - _playingAnchorUtc).TotalSeconds)
-            : Math.Max(0, _pausedPositionSec);
+        // 播放态判定：
+        // 1) 若用户在灵动岛刚刚点击过播放/暂停且处于短暂乐观窗口内（尚未被新 elog 事件覆盖），显示乐观态；
+        // 2) 若 elog 已读到明确的播放/暂停事件（_hasExplicitState），严格以 elog 为准，绝不用音频峰值推翻它；
+        // 3) 仅当尚未读到任何明确状态事件（如刚启动日志无记录）时，才在连续发声 ≥ 2.5s 时临时返回播放态，且不写回 _isPlaying。
+        bool isPlaying;
+        if (_optimisticIsPlaying.HasValue && now < _optimisticUntilUtc)
+        {
+            isPlaying = _optimisticIsPlaying.Value;
+        }
+        else
+        {
+            _optimisticIsPlaying = null;
+            if (_hasExplicitState)
+            {
+                isPlaying = _isPlaying;
+            }
+            else
+            {
+                isPlaying = _continuousSoundSinceUtc.HasValue &&
+                            (now - _continuousSoundSinceUtc.Value).TotalSeconds >= 2.5;
+            }
+        }
+
+        double posSec;
+        if (isPlaying)
+        {
+            var anchor = !_hasExplicitState && _continuousSoundSinceUtc.HasValue
+                ? _continuousSoundSinceUtc.Value - TimeSpan.FromSeconds(_pausedPositionSec)
+                : _playingAnchorUtc;
+            posSec = Math.Max(0, (now - anchor).TotalSeconds);
+        }
+        else
+        {
+            posSec = Math.Max(0, _pausedPositionSec);
+        }
 
         TimeSpan duration = _track?.Duration ?? TimeSpan.Zero;
         if (duration > TimeSpan.Zero && posSec > duration.TotalSeconds)
@@ -205,21 +246,24 @@ public sealed partial class NetEaseElogService : IDisposable
             CoverBytes: coverBytes);
     }
 
-    /// <summary>用户点击播放/暂停后乐观翻转一次状态，同时等待 elog 下一帧确认。</summary>
+    /// <summary>用户点击播放/暂停后短暂显示乐观状态（2.5s），不篡改底层 elog 状态机，等待 elog 确认。</summary>
     public void NotifyOptimisticTogglePlayPause()
     {
         var now = DateTimeOffset.UtcNow;
-        if (_isPlaying)
+        bool current = (_optimisticIsPlaying.HasValue && now < _optimisticUntilUtc)
+            ? _optimisticIsPlaying.Value
+            : _isPlaying;
+        bool next = !current;
+        _optimisticIsPlaying = next;
+        _optimisticUntilUtc = now.AddSeconds(2.5);
+        if (!next && _isPlaying)
         {
             _pausedPositionSec = Math.Max(0, (now - _playingAnchorUtc).TotalSeconds);
-            _isPlaying = false;
         }
-        else
+        else if (next && !_isPlaying)
         {
             _playingAnchorUtc = now - TimeSpan.FromSeconds(_pausedPositionSec);
-            _isPlaying = true;
         }
-        _lastEventUtc = now;
     }
 
     /// <summary>手动校准本地歌词进度。</summary>
@@ -419,10 +463,24 @@ public sealed partial class NetEaseElogService : IDisposable
                     EnsureCoverDownloadedAsync(meta.CoverUrl);
                 }
 
+                bool startsPlaying = line.Contains("\"playOneTrackInPlayingList\"", StringComparison.Ordinal);
                 if (isNewSong)
                 {
-                    bool startsPlaying = line.Contains("\"playOneTrackInPlayingList\"", StringComparison.Ordinal);
                     _isPlaying = startsPlaying;
+                    if (startsPlaying)
+                    {
+                        _hasExplicitState = true;
+                        _optimisticIsPlaying = null;
+                    }
+                    _pausedPositionSec = 0;
+                    _playingAnchorUtc = eventUtc;
+                    _lastEventUtc = eventUtc;
+                }
+                else if (startsPlaying)
+                {
+                    _isPlaying = true;
+                    _hasExplicitState = true;
+                    _optimisticIsPlaying = null;
                     _pausedPositionSec = 0;
                     _playingAnchorUtc = eventUtc;
                     _lastEventUtc = eventUtc;
@@ -447,6 +505,8 @@ public sealed partial class NetEaseElogService : IDisposable
                         _track = _playingListMap.TryGetValue(sid, out var m) ? m : null;
                     }
                     _isPlaying = true;
+                    _hasExplicitState = true;
+                    _optimisticIsPlaying = null;
                     _pausedPositionSec = 0;
                     _playingAnchorUtc = eventUtc;
                     _lastEventUtc = eventUtc;
@@ -468,6 +528,34 @@ public sealed partial class NetEaseElogService : IDisposable
             return;
         }
 
+        if (line.Contains("【playing】,\"pause\"", StringComparison.Ordinal))
+        {
+            double currentSec = _isPlaying
+                ? Math.Max(0, (eventUtc - _playingAnchorUtc).TotalSeconds)
+                : Math.Max(0, _pausedPositionSec);
+            _isPlaying = false;
+            _hasExplicitState = true;
+            _optimisticIsPlaying = null;
+            _pausedPositionSec = currentSec;
+            _playingAnchorUtc = eventUtc - TimeSpan.FromSeconds(currentSec);
+            _lastEventUtc = eventUtc;
+            return;
+        }
+
+        if (line.Contains("【playing】,\"resume\"", StringComparison.Ordinal))
+        {
+            double currentSec = _isPlaying
+                ? Math.Max(0, (eventUtc - _playingAnchorUtc).TotalSeconds)
+                : Math.Max(0, _pausedPositionSec);
+            _isPlaying = true;
+            _hasExplicitState = true;
+            _optimisticIsPlaying = null;
+            _pausedPositionSec = currentSec;
+            _playingAnchorUtc = eventUtc - TimeSpan.FromSeconds(currentSec);
+            _lastEventUtc = eventUtc;
+            return;
+        }
+
         if (line.Contains("\"native", StringComparison.Ordinal) &&
             line.Contains("state\"", StringComparison.Ordinal))
         {
@@ -480,6 +568,8 @@ public sealed partial class NetEaseElogService : IDisposable
 
                 bool nowPlaying = stateCode == 1;
                 _isPlaying = nowPlaying;
+                _hasExplicitState = true;
+                _optimisticIsPlaying = null;
                 _pausedPositionSec = currentSec;
                 _playingAnchorUtc = eventUtc - TimeSpan.FromSeconds(currentSec);
                 _lastEventUtc = eventUtc;
@@ -608,22 +698,32 @@ public sealed partial class NetEaseElogService : IDisposable
     private void EnsureCoverDownloadedAsync(string coverUrl)
     {
         if (string.IsNullOrWhiteSpace(coverUrl) || _coverCache.ContainsKey(coverUrl)) return;
+        if (_coverFailCooldown.TryGetValue(coverUrl, out var retryAfter) && DateTimeOffset.UtcNow < retryAfter) return;
         if (!_coverInFlight.TryAdd(coverUrl, 0)) return;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                var url = coverUrl.Contains('?') ? coverUrl : $"{coverUrl}?param=240y240";
+                var normalized = coverUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                    ? "https://" + coverUrl["http://".Length..]
+                    : coverUrl;
+                var url = normalized.Contains('?') ? normalized : $"{normalized}?param=240y240";
                 var bytes = await _http.GetByteArrayAsync(url).ConfigureAwait(false);
                 if (bytes.Length > 0 && bytes.Length < 4 * 1024 * 1024)
                 {
                     _coverCache[coverUrl] = bytes;
+                    _coverFailCooldown.TryRemove(coverUrl, out _);
                 }
             }
             catch (Exception ex)
             {
-                _log($"网易云封面下载失败：{ex.Message}");
+                bool firstOrExpired = !_coverFailCooldown.ContainsKey(coverUrl);
+                _coverFailCooldown[coverUrl] = DateTimeOffset.UtcNow.AddSeconds(45);
+                if (firstOrExpired)
+                {
+                    _log($"网易云封面下载失败：{ex.Message}");
+                }
             }
             finally
             {

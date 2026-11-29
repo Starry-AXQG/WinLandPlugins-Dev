@@ -119,6 +119,7 @@ public sealed class AudioDeviceService : IDisposable
     private volatile List<SpatialSoundOption> _cachedSpatial = [];
     private long _devicesVersion;
     private long _mixerVersion;
+    private long _mixerRefreshSeq;
     private long _spatialVersion;
 
     // 实时音频电平与系统主音量（后台电平线程写入，UI 线程无锁读取）
@@ -274,6 +275,23 @@ public sealed class AudioDeviceService : IDisposable
     public List<AudioDeviceInfo> GetOutputDevices() => _cachedDevices;
 
     public List<MixerSessionInfo> GetVolumeMixerSessions() => _cachedMixer;
+
+    /// <summary>
+    /// 请求一次音量合成器刷新并等待本轮枚举完成（最多 timeoutMs），返回最新快照；
+    /// 避免「先请求、立即读取」拿到上一轮（约 1.5s 前）过时发声状态。超时则回退返回当前缓存。
+    /// </summary>
+    public async Task<List<MixerSessionInfo>> GetFreshVolumeMixerSessionsAsync(int timeoutMs = 350)
+    {
+        if (_disposed) return _cachedMixer;
+        long seq = Interlocked.Read(ref _mixerRefreshSeq);
+        RequestRefreshMixer();
+        var deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
+        while (!_disposed && Interlocked.Read(ref _mixerRefreshSeq) <= seq && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(15).ConfigureAwait(false);
+        }
+        return _cachedMixer;
+    }
 
     public List<SpatialSoundOption> GetSpatialSoundOptions() => _cachedSpatial;
 
@@ -840,13 +858,15 @@ public sealed class AudioDeviceService : IDisposable
     {
         if (_disposed || _enumerator is null) return false;
         var next = QueryVolumeMixerInternal(_enumerator);
+        bool changed = false;
         if (!MixersEqual(_cachedMixer, next))
         {
             _cachedMixer = next;
             Interlocked.Increment(ref _mixerVersion);
-            return true;
+            changed = true;
         }
-        return false;
+        Interlocked.Increment(ref _mixerRefreshSeq);
+        return changed;
     }
 
     private bool RefreshSpatialOnWorker(bool force = false)

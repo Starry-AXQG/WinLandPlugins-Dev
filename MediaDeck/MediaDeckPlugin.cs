@@ -223,6 +223,11 @@ public sealed class MediaDeckPlugin : IslandPluginBase
                 RenderMediaSnapshot();
             })));
         }
+        Context.Register(Context.OnSettingsChanged("lyrics_online_search", () => RunOnUI(() =>
+        {
+            _lyricsService.ClearCache();
+            RenderMediaSnapshot();
+        })));
         Context.Register(Context.OnSettingsChanged("spotlight_compact_view", () =>
         {
             RunOnUI(() => _spotlightView?.SetCompactView(Settings.Get("spotlight_compact_view", false)));
@@ -420,7 +425,7 @@ public sealed class MediaDeckPlugin : IslandPluginBase
         _lyricsService.EnsureLyricsAsync(inst.Title, inst.Artist, inst.Duration, () =>
         {
             if (!_stopped) RunOnUI(RenderMediaSnapshot);
-        }, inst.NetEaseSongId, inst.SourceAppId, inst.LocalFilePath);
+        }, inst.NetEaseSongId, inst.SourceAppId, inst.LocalFilePath, Settings.Get("lyrics_online_search", false));
         return _lyricsService.GetTriplet(inst.Title, inst.Artist, inst.EstimatedPosition, inst.LocalFilePath, showTrans, showRoma);
     }
 
@@ -732,6 +737,20 @@ public sealed class MediaDeckPlugin : IslandPluginBase
             IsEnabled = initLyricsOn,
             MinWidth = 190,
         };
+        var onlineSearchCheck = new CheckBox
+        {
+            Content = "允许尝试联网搜取歌词",
+            IsChecked = Settings.Get("lyrics_online_search", false),
+            IsEnabled = initLyricsOn,
+        };
+        var onlineSearchDesc = new TextBlock
+        {
+            Text = "开启后，所有媒体实例在无歌词时都将尝试通过媒体标题信息联网搜索歌词，这可在播放 MV 等场景下显示同步歌词，但有概率关联到错误的歌词。",
+            FontSize = 12,
+            Opacity = 0.70,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(28, -6, 0, 0),
+        };
 
         bool loadingLyrics = true;
         lyricsToggle.Toggled += (_, _) =>
@@ -742,8 +761,11 @@ public sealed class MediaDeckPlugin : IslandPluginBase
             romaCheck.IsEnabled = on;
             compactOnlyTransCheck.IsEnabled = on;
             compactTwoLinesCheck.IsEnabled = on;
+            onlineSearchCheck.IsEnabled = on;
             Settings.Set("lyrics_enabled", on);
         };
+        onlineSearchCheck.Checked += (_, _) => { if (!loadingLyrics) Settings.Set("lyrics_online_search", true); };
+        onlineSearchCheck.Unchecked += (_, _) => { if (!loadingLyrics) Settings.Set("lyrics_online_search", false); };
         transCheck.Checked += (_, _) => { if (!loadingLyrics) Settings.Set("lyrics_show_translation", true); };
         transCheck.Unchecked += (_, _) => { if (!loadingLyrics) Settings.Set("lyrics_show_translation", false); };
         romaCheck.Checked += (_, _) => { if (!loadingLyrics) Settings.Set("lyrics_show_romanization", true); };
@@ -776,7 +798,7 @@ public sealed class MediaDeckPlugin : IslandPluginBase
         var lyricsStack = new StackPanel
         {
             Spacing = 8,
-            Children = { lyricsSectionTitle, lyricsToggle, lyricsCheckRow, compactSubLabel, compactCheckRow },
+            Children = { lyricsSectionTitle, lyricsToggle, lyricsCheckRow, onlineSearchCheck, onlineSearchDesc, compactSubLabel, compactCheckRow },
         };
         panel.Children.Add(new Border
         {

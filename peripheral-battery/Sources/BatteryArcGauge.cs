@@ -25,6 +25,7 @@ internal sealed class BatteryArcGauge
 
     private readonly double _diameter;
     private readonly double _strokeThickness;
+    private readonly double _iconFontSize;
     private readonly double _radius;
     private readonly double _cx;
     private readonly double _cy;
@@ -32,6 +33,7 @@ internal sealed class BatteryArcGauge
     private readonly XamlPath _trackPath;
     private readonly XamlPath _valuePath;
     private readonly FontIcon _centerIcon;
+    private readonly TranslateTransform _iconTransform = new();
     private readonly TextBlock _percentText;
     private readonly Grid _boltHost;
     private readonly XamlPath _boltHalo;
@@ -51,6 +53,7 @@ internal sealed class BatteryArcGauge
     {
         _diameter = diameter;
         _strokeThickness = strokeThickness;
+        _iconFontSize = iconFontSize;
 
         // 顶部留出少量余量给闪电尖端，防止被裁切
         var inset = strokeThickness / 2.0 + 2.0;
@@ -93,9 +96,10 @@ internal sealed class BatteryArcGauge
             Foreground = textBrush,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            // 视觉中心略微上移，给底部缺口处的百分比留出呼吸空间
-            Margin = new Thickness(0, 0, 0, Math.Round(diameter * 0.08)),
+            UseLayoutRounding = false,
+            RenderTransform = _iconTransform,
         };
+        ApplyIconOpticalOffset("\uE83F");
 
         _percentText = new TextBlock
         {
@@ -147,9 +151,10 @@ internal sealed class BatteryArcGauge
         _boltHost.Children.Add(_boltHalo);
         _boltHost.Children.Add(_boltFill);
 
+        // Root 宽度与圆弧 Path 严格一致（均为 diameter），避免 125%/175% DPI 下因 +4 产生奇偶像素半像素偏移
         Root = new Grid
         {
-            Width = diameter + 4,
+            Width = diameter,
             Height = diameter,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
@@ -189,13 +194,16 @@ internal sealed class BatteryArcGauge
         if (device is null)
         {
             _centerIcon.Glyph = fallbackGlyph;
+            ApplyIconOpticalOffset(fallbackGlyph);
             _percentText.Text = "—";
             _valuePath.Opacity = 0;
             _boltHost.Visibility = Visibility.Collapsed;
             return;
         }
 
-        _centerIcon.Glyph = useTypeIcons ? device.Glyph : fallbackGlyph;
+        var glyph = useTypeIcons ? device.Glyph : fallbackGlyph;
+        _centerIcon.Glyph = glyph;
+        ApplyIconOpticalOffset(glyph);
         _percentText.Text = device.LevelText;
 
         var arcColor = EvaluateArcColor(device, threshold);
@@ -278,5 +286,32 @@ internal sealed class BatteryArcGauge
         var geometry = new PathGeometry();
         geometry.Figures.Add(figure);
         return geometry;
+    }
+
+    /// <summary>
+    /// 针对 Segoe Fluent Icons（16×16 设计网格）各外设字形的真实墨迹边界做亚像素光学中心补偿：
+    /// - 基准上移（baseY）：为底部 90° 缺口处的百分比文字留出呼吸空间（适配耳机 \uE7F6 等底部重心偏低的高图标）；
+    /// - 鼠标（\uE962）：字形墨迹横向占 [2, 13]/16（中心在 7.5/16，天然左偏 3.125% Em），向右补偿并微调下移；
+    /// - 手柄（\uE7FC）/ 键盘（\uE765）：字形墨迹纵向仅占 [2, 13]/16（扁平且偏上），大幅回落使其视觉落在圆环正中；
+    /// - 手机（\uE8EA）：纵向满高 [0, 16]/16，与鼠标保持相近纵向高度；
+    /// - 电池兜底（\uE83F）：右侧带正极凸起（横向占 [2, 15]/16，天然右偏 3.125% Em）且纵向扁平，向左并向下回落补偿。
+    /// </summary>
+    private void ApplyIconOpticalOffset(string glyph)
+    {
+        var baseY = -_diameter * 0.038;
+
+        var (dxEm, dyEm) = glyph switch
+        {
+            "\uE962" => (0.042, 0.015),    // Mouse：右移 ~0.9 DIP（~1.1px @125%），微调下移
+            "\uE7FC" => (0.008, 0.115),    // Gamepad：下移 ~2.4 DIP（~3.0px @125%），消除偏高感
+            "\uE765" => (0.000, 0.115),    // Keyboard：下移 ~2.4 DIP（~3.0px @125%），消除偏高感
+            "\uE7F6" => (0.000, 0.000),    // Headset：字形横向完全对称，纵向保持最佳呼吸间距
+            "\uE8EA" => (0.000, 0.015),    // Phone：纵向满高图标，轻微下移对齐视觉中心
+            "\uE83F" => (-0.031, 0.085),   // Battery：抵消右侧正极凸起并下移扁平机身
+            _ => (0.000, 0.020),
+        };
+
+        _iconTransform.X = _iconFontSize * dxEm;
+        _iconTransform.Y = baseY + _iconFontSize * dyEm;
     }
 }

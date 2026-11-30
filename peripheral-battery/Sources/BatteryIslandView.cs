@@ -24,7 +24,7 @@ public sealed class BatteryIslandView : UserControl, IMorphView
     // 胶囊态尺寸
     private const double CapsuleHeight = 40;
     private const double CapsuleGaugeDiameter = 34;
-    private const double CapsuleItemSpacing = 10;
+    private const double CapsuleItemSpacing = 14;
 
     // 卡片态：单行标准容器尺寸
     private const double SingleRowCardWidth = 88;
@@ -345,8 +345,8 @@ public sealed class BatteryIslandView : UserControl, IMorphView
                 }
             }
 
-            var rowWidth = capsuleShown * (CapsuleGaugeDiameter + 4) + (capsuleShown - 1) * CapsuleItemSpacing;
-            _desiredCompactWidth = Math.Max(110, rowWidth + 28);
+            var rowWidth = capsuleShown * CapsuleGaugeDiameter + (capsuleShown - 1) * CapsuleItemSpacing;
+            _desiredCompactWidth = Math.Max(110, rowWidth + 32);
         }
 
         // 2. 展开卡片态更新

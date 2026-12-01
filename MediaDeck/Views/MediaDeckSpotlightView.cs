@@ -101,7 +101,6 @@ public sealed class MediaDeckSpotlightView : UserControl
     private readonly Grid _spatialShadowReceiver = new() { IsHitTestVisible = false };
 
     private readonly StackPanel _mediaCardsPanel;
-    private readonly TextBlock _mediaCountBadgeText;
 
     // 布局与翻页控件
     private readonly Grid _headerShadowReceiver = new() { IsHitTestVisible = false };
@@ -387,30 +386,6 @@ public sealed class MediaDeckSpotlightView : UserControl
         _columnsGrid.Children.Add(colSpatial);
 
         // ==================== 第 2 页 / 下半区：全部媒体播放实例（一行一张，可滚动） ====================
-        _mediaCountBadgeText = CreateCenteredText("0 个实例", 11, FontWeights.SemiBold, _accentBrush);
-        var countBadge = new Border
-        {
-            Height = 20,
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(8, 0, 8, 0),
-            Background = _accentSoftBgBrush,
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = _mediaCountBadgeText,
-        };
-
-        var mediaHeader = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Margin = new Thickness(2, 2, 2, 0),
-            Children =
-            {
-                new FontIcon { Glyph = "\uE8D6", FontSize = 13, Foreground = _accentBrush, VerticalAlignment = VerticalAlignment.Center },
-                CreateCenteredText("媒体播放实例", 13, FontWeights.SemiBold, _textBrush),
-                countBadge,
-            },
-        };
-
         _mediaCardsPanel = new StackPanel
         {
             Spacing = 10,
@@ -424,13 +399,10 @@ public sealed class MediaDeckSpotlightView : UserControl
             Content = _mediaCardsPanel,
         };
 
-        _mediaSection = new Grid { RowSpacing = 8 };
-        _mediaSection.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        _mediaSection.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        Grid.SetRow(mediaHeader, 0);
-        Grid.SetRow(mediaScroll, 1);
-        _mediaSection.Children.Add(mediaHeader);
-        _mediaSection.Children.Add(mediaScroll);
+        _mediaSection = new Grid
+        {
+            Children = { mediaScroll },
+        };
 
         // ==================== 主体容器（支持紧凑单页 / 宽松双页无缝切换） ====================
         _audioRowDef = new RowDefinition { Height = new GridLength(1, GridUnitType.Star) };
@@ -723,7 +695,6 @@ public sealed class MediaDeckSpotlightView : UserControl
         if (!_isLoaded) return;
 
         var snapshot = _mediaSnapshotProvider();
-        _mediaCountBadgeText.Text = $"{snapshot.Count} 个实例";
 
         if (snapshot.Count == 0)
         {

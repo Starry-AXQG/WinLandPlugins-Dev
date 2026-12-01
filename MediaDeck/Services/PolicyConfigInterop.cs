@@ -73,25 +73,46 @@ internal static class PolicyConfigInterop
         [PreserveSig] int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int bVisible);
     }
 
-    public static bool SetDefaultAudioEndpoint(string deviceId)
+    public static bool SetDefaultAudioEndpoint(string deviceId, bool includeCommunications = true)
     {
         try
         {
             var comObj = new PolicyConfigClientComObject();
             if (comObj is IPolicyConfig client)
             {
-                // 优先切换 Multimedia 角色（系统枚举默认设备以此为准），再切 Console 与 Communications
-                int hr1 = client.SetDefaultEndpoint(deviceId, ERole.Multimedia);
-                int hr2 = client.SetDefaultEndpoint(deviceId, ERole.Console);
-                int hr3 = client.SetDefaultEndpoint(deviceId, ERole.Communications);
-                if (hr1 == 0 || hr2 == 0 || hr3 == 0) return true;
+                // Windows 11 系统声音设置、任务栏音量面板与 WinRT AudioDeviceRole.Default 均以 Console 为主默认输出角色，
+                // 配合 Multimedia 同步媒体流路由；若蓝牙端点正忙导致单次瞬态失败，间隔 40ms 补试一次确保双角色一致。
+                int hrConsole = client.SetDefaultEndpoint(deviceId, ERole.Console);
+                int hrMedia = client.SetDefaultEndpoint(deviceId, ERole.Multimedia);
+                if (hrConsole != 0 || hrMedia != 0)
+                {
+                    Thread.Sleep(40);
+                    if (hrConsole != 0) hrConsole = client.SetDefaultEndpoint(deviceId, ERole.Console);
+                    if (hrMedia != 0) hrMedia = client.SetDefaultEndpoint(deviceId, ERole.Multimedia);
+                }
+
+                if (includeCommunications)
+                {
+                    _ = client.SetDefaultEndpoint(deviceId, ERole.Communications);
+                }
+                return hrConsole == 0 || hrMedia == 0;
             }
             if (comObj is IPolicyConfigVista vista)
             {
-                int hr1 = vista.SetDefaultEndpoint(deviceId, ERole.Multimedia);
-                int hr2 = vista.SetDefaultEndpoint(deviceId, ERole.Console);
-                int hr3 = vista.SetDefaultEndpoint(deviceId, ERole.Communications);
-                return hr1 == 0 || hr2 == 0 || hr3 == 0;
+                int hrConsole = vista.SetDefaultEndpoint(deviceId, ERole.Console);
+                int hrMedia = vista.SetDefaultEndpoint(deviceId, ERole.Multimedia);
+                if (hrConsole != 0 || hrMedia != 0)
+                {
+                    Thread.Sleep(40);
+                    if (hrConsole != 0) hrConsole = vista.SetDefaultEndpoint(deviceId, ERole.Console);
+                    if (hrMedia != 0) hrMedia = vista.SetDefaultEndpoint(deviceId, ERole.Multimedia);
+                }
+
+                if (includeCommunications)
+                {
+                    _ = vista.SetDefaultEndpoint(deviceId, ERole.Communications);
+                }
+                return hrConsole == 0 || hrMedia == 0;
             }
             return false;
         }
@@ -100,6 +121,12 @@ internal static class PolicyConfigInterop
             return false;
         }
     }
+
+    /// <summary>
+    /// 仅对齐播放类默认角色（Console + Multimedia），不触碰 Communications，避免二次触发蓝牙 HFP 免提重协商。
+    /// </summary>
+    public static void EnsurePlaybackRolesDefault(string deviceId)
+        => _ = SetDefaultAudioEndpoint(deviceId, includeCommunications: false);
 
     // ---- Shell AppsFolder AUMID 解析（解析 Zen/Firefox 哈希 AUMID、Spotify Store 应用等）----
 

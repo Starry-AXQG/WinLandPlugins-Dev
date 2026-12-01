@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Diagnostics;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
@@ -71,6 +71,8 @@ public sealed class AudioDeviceService : IDisposable
 
     private sealed record CachedPidMeta(string ProcessName, string? ExePath, long VerifiedAtTicks);
 
+    private const string SpatialFormatOffGuid = "{00000000-0000-0000-0000-000000000000}";
+
     private static readonly PropertyKey PkeyEndpointFormFactor =
         new(new Guid("1da5d803-d492-4edd-8c23-e0c0ffee7f0e"), 0);
 
@@ -82,6 +84,13 @@ public sealed class AudioDeviceService : IDisposable
 
     private static readonly PropertyKey PkeyDeviceInterfaceFriendlyName =
         new(new Guid("026e516e-b814-414b-83cd-856d6fef4822"), 2);
+
+    // Dolby DAX3 端点扬声器全景声授权标记（值为 1 表示该物理扬声器受 OEM 授权支持 Dolby Atmos for Speakers，0 表示不支持）
+    private static readonly PropertyKey PkeyDolbyDaxSpeakerSupported =
+        new(new Guid("5510c7ab-dfc2-40d0-a98b-5f77f697005e"), 13);
+
+    private static readonly PropertyKey PkeyDolbySpeakerEndpointFlag =
+        new(new Guid("dd0df94b-53a2-4a92-854e-91f42e28fd7b"), 0);
 
     private readonly Action<string> _log;
     private readonly AutoResetEvent _controlSignal = new(false);
@@ -96,6 +105,20 @@ public sealed class AudioDeviceService : IDisposable
     private readonly ConcurrentDictionary<int, CachedPidMeta> _pidMetaCache = new();
     private readonly ConcurrentDictionary<int, float> _pendingSessionVolumes = new();
     private readonly ConcurrentDictionary<int, bool> _pendingSessionMutes = new();
+    private readonly ConcurrentDictionary<string, byte> _unsupportedSpatialPairs = new(StringComparer.OrdinalIgnoreCase);
+
+    // 每个输出端点的静态空间音效能力（硬件/驱动决定，运行期不变）与最近一次读到的当前格式，键为 MMDevice ID
+    private readonly ConcurrentDictionary<string, string[]> _spatialCapCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _spatialLastFormat = new(StringComparer.OrdinalIgnoreCase);
+    private long _switchSeq;
+
+    private static readonly (string Subtype, string Name)[] SpatialCandidates =
+    {
+        (SpatialAudioFormatSubtype.DolbyAtmosForSpeakers, "Dolby Atmos for Speakers"),
+        (SpatialAudioFormatSubtype.WindowsSonic, "用于耳机的 Windows Sonic"),
+        (SpatialAudioFormatSubtype.DolbyAtmosForHeadphones, "Dolby Atmos for Headphones"),
+        (SpatialAudioFormatSubtype.DTSHeadphoneX, "DTS Headphone:X"),
+    };
 
     // 实时控制待执行状态（受 _controlLock 保护，高频触发自动合并为最新值）
     private string? _pendingSwitchDeviceId;
@@ -255,15 +278,29 @@ public sealed class AudioDeviceService : IDisposable
     {
         if (_disposed || string.IsNullOrWhiteSpace(deviceId)) return;
 
+        // 切换代次 +1：所有在此之前发起、之后才返回的枚举结果一律作废，杜绝旧默认设备回写导致高亮跳回
+        Interlocked.Increment(ref _switchSeq);
         _lockedTargetDeviceId = deviceId;
-        Interlocked.Exchange(ref _lockedTargetUntilTicks, DateTimeOffset.UtcNow.AddMilliseconds(1600).UtcTicks);
+        // 目标锁保持到控制线程确认系统 Console/Multimedia 角色均已切到目标为止（安全上限 8s）
+        Interlocked.Exchange(ref _lockedTargetUntilTicks, DateTimeOffset.UtcNow.AddMilliseconds(8000).UtcTicks);
 
         // 乐观更新，UI 零等待
         _cachedDevices = _cachedDevices
             .Select(d => d with { IsDefault = string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase) })
             .ToList();
         Interlocked.Increment(ref _devicesVersion);
+
+        // 空间音效：直接用预热的目标设备能力缓存瞬时重建列表（纯内存，0 COM 调用）
+        if (_spatialCapCache.TryGetValue(deviceId, out var cap))
+        {
+            _spatialLastFormat.TryGetValue(deviceId, out var lastFmt);
+            _cachedSpatial = BuildSpatialOptions(deviceId, cap, lastFmt ?? SpatialFormatOffGuid);
+            _lastSpatialDeviceId = deviceId;
+            Interlocked.Increment(ref _spatialVersion);
+        }
+
         DevicesChanged?.Invoke();
+        CacheUpdated?.Invoke();
 
         lock (_controlLock)
         {
@@ -325,18 +362,32 @@ public sealed class AudioDeviceService : IDisposable
     {
         if (_disposed) return;
 
+        bool targetIsOff = IsSpatialFormatOff(subtype);
+
         // 乐观更新
         _cachedSpatial = _cachedSpatial
-            .Select(o => o with { IsActive = string.Equals(o.Subtype, subtype ?? string.Empty, StringComparison.OrdinalIgnoreCase) })
+            .Select(o => o with
+            {
+                IsActive = targetIsOff
+                    ? IsSpatialFormatOff(o.Subtype)
+                    : string.Equals(o.Subtype, subtype, StringComparison.OrdinalIgnoreCase),
+            })
             .ToList();
         Interlocked.Increment(ref _spatialVersion);
         CacheUpdated?.Invoke();
 
         lock (_controlLock)
         {
-            _pendingSpatialSubtype = subtype ?? string.Empty;
+            // WinRT SpatialAudioDeviceConfiguration 要求关闭空间音效时传入全零 GUID "{00000000-0000-0000-0000-000000000000}"（空字符串会静默返回 AccessDenied）
+            _pendingSpatialSubtype = targetIsOff ? SpatialFormatOffGuid : subtype!;
         }
         SignalControl();
+    }
+
+    private static bool IsSpatialFormatOff(string? subtype)
+    {
+        if (string.IsNullOrWhiteSpace(subtype)) return true;
+        return Guid.TryParse(subtype, out var g) && g == Guid.Empty;
     }
 
     private void SignalControl()
@@ -349,14 +400,21 @@ public sealed class AudioDeviceService : IDisposable
     {
         if (_disposed) return;
         Interlocked.Or(ref _pendingRefreshFlags, (int)flags);
+        long nowTicks = DateTimeOffset.UtcNow.UtcTicks;
         if (debounceMs > 0)
         {
-            long targetTicks = DateTimeOffset.UtcNow.AddMilliseconds(debounceMs).UtcTicks;
+            // 固定窗口防抖：仅在当前没有生效中的防抖窗口时才开新窗口，后续回调只合并标记、绝不向后顺延，
+            // 彻底杜绝蓝牙切换时数十次属性回调把刷新无限推迟数秒的「饥饿」问题
             long cur = Interlocked.Read(ref _refreshNotBeforeTicks);
-            if (targetTicks > cur)
+            if (cur <= nowTicks)
             {
-                Interlocked.Exchange(ref _refreshNotBeforeTicks, targetTicks);
+                Interlocked.Exchange(ref _refreshNotBeforeTicks, nowTicks + debounceMs * TimeSpan.TicksPerMillisecond);
             }
+        }
+        else
+        {
+            // 紧急刷新：立即结束任何防抖等待
+            Interlocked.Exchange(ref _refreshNotBeforeTicks, 0);
         }
         try { _refreshSignal.Set(); } catch { }
     }
@@ -406,14 +464,33 @@ public sealed class AudioDeviceService : IDisposable
                     // 1) 优先执行默认音频输出设备切换
                     if (switchId is not null)
                     {
+                        long mySeq = Interlocked.Read(ref _switchSeq);
                         bool ok = PolicyConfigInterop.SetDefaultAudioEndpoint(switchId);
                         if (!ok)
                         {
-                            _lockedTargetDeviceId = null;
-                            Interlocked.Exchange(ref _lockedTargetUntilTicks, 0);
+                            _log($"切换默认音频输出设备失败：{switchId}");
+                            if (Interlocked.Read(ref _switchSeq) == mySeq)
+                            {
+                                _lockedTargetDeviceId = null;
+                                Interlocked.Exchange(ref _lockedTargetUntilTicks, 0);
+                            }
                         }
                         else
                         {
+                            // 校验系统 Console + Multimedia 两个播放角色确实都已落到目标设备；
+                            // 蓝牙耳机迁移活动音频流时偶发单角色未生效，补一次仅播放角色的对齐，确认后再释放目标锁
+                            bool confirmed = WaitPlaybackRolesConfirmed(controlEnum, switchId, mySeq);
+                            if (Interlocked.Read(ref _switchSeq) == mySeq)
+                            {
+                                Interlocked.Exchange(ref _lockedTargetUntilTicks, confirmed
+                                    ? DateTimeOffset.UtcNow.AddMilliseconds(500).UtcTicks
+                                    : 0);
+                                if (!confirmed)
+                                {
+                                    _log($"默认音频输出设备切换未被系统完全确认：{switchId}");
+                                }
+                            }
+
                             // 切换成功后，若用户没有同时按下静音/调音量，立即读取新耳机/扬声器的真实音量与静音状态同步给 UI
                             bool userOverrodeVolOrMute;
                             lock (_controlLock)
@@ -433,10 +510,27 @@ public sealed class AudioDeviceService : IDisposable
                                 }
                                 catch { }
                             }
+
+                            // 直接在控制线程读取目标设备的真实空间音效（约 5ms），不排在耗时的合成器枚举之后
+                            if (Interlocked.Read(ref _switchSeq) == mySeq)
+                            {
+                                var spatial = QuerySpatialForDevice(controlEnum, switchId, refreshCaps: false);
+                                if (spatial is not null && Interlocked.Read(ref _switchSeq) == mySeq)
+                                {
+                                    _lastSpatialDeviceId = switchId;
+                                    if (!SpatialsEqual(_cachedSpatial, spatial))
+                                    {
+                                        _cachedSpatial = spatial;
+                                        Interlocked.Increment(ref _spatialVersion);
+                                    }
+                                    CacheUpdated?.Invoke();
+                                }
+                            }
                         }
 
                         _resetMeterFlag = true;
-                        RequestCoalescedRefresh(RefreshFlags.All, debounceMs: 70);
+                        RequestCoalescedRefresh(RefreshFlags.Devices, debounceMs: 0);
+                        RequestCoalescedRefresh(RefreshFlags.Mixer, debounceMs: 0);
                     }
 
                     // 2) 立即执行系统主音量 / 主静音（同时覆盖目标锁定设备与当前默认设备，杜绝设备切换过渡期漏静音）
@@ -457,11 +551,33 @@ public sealed class AudioDeviceService : IDisposable
                     {
                         try
                         {
-                            var winrtDeviceId = MediaDevice.GetDefaultAudioRenderId(AudioDeviceRole.Default);
+                            var targetMmId = ResolveEffectiveDefaultId(controlEnum);
+                            var winrtDeviceId = string.IsNullOrWhiteSpace(targetMmId)
+                                ? MediaDevice.GetDefaultAudioRenderId(AudioDeviceRole.Default)
+                                : ToWinrtDeviceId(targetMmId);
                             if (!string.IsNullOrWhiteSpace(winrtDeviceId))
                             {
                                 var config = SpatialAudioDeviceConfiguration.GetForDeviceId(winrtDeviceId);
-                                config?.SetDefaultSpatialAudioFormatAsync(spatialSubtype).AsTask().GetAwaiter().GetResult();
+                                if (config is not null)
+                                {
+                                    string targetGuid = IsSpatialFormatOff(spatialSubtype) ? SpatialFormatOffGuid : spatialSubtype;
+                                    var res = config.SetDefaultSpatialAudioFormatAsync(targetGuid).AsTask().GetAwaiter().GetResult();
+                                    if (res is not null && res.Status != SetDefaultSpatialAudioFormatStatus.Succeeded)
+                                    {
+                                        if (!IsSpatialFormatOff(targetGuid) &&
+                                            res.Status is SetDefaultSpatialAudioFormatStatus.NotSupportedOnAudioEndpoint
+                                                      or SetDefaultSpatialAudioFormatStatus.LicenseNotValidForAudioEndpoint
+                                                      or SetDefaultSpatialAudioFormatStatus.LicenseExpired)
+                                        {
+                                            _unsupportedSpatialPairs[$"{winrtDeviceId}||{targetGuid}"] = 0;
+                                        }
+                                        _log($"切换空间音效未生效（{targetGuid}）：Status={res.Status}");
+                                    }
+                                    else if (!string.IsNullOrWhiteSpace(targetMmId))
+                                    {
+                                        _spatialLastFormat[targetMmId] = targetGuid;
+                                    }
+                                }
                             }
                         }
                         catch (Exception ex)
@@ -589,6 +705,69 @@ public sealed class AudioDeviceService : IDisposable
         Interlocked.Exchange(ref _delayedDeviceRecheckTicks, target);
     }
 
+    private static string ToWinrtDeviceId(string mmDeviceId)
+        => $@"\\?\SWD#MMDEVAPI#{mmDeviceId}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}";
+
+    private static string? TryGetDefaultId(MMDeviceEnumerator enumerator, Role role)
+    {
+        try
+        {
+            using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, role);
+            return def.ID;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 当前「有效默认输出设备」：切换目标锁生效期间以目标为准，否则以 Windows 声音设置所展示的 Console 角色为准。
+    /// </summary>
+    private string? ResolveEffectiveDefaultId(MMDeviceEnumerator enumerator)
+    {
+        var lockedId = _lockedTargetDeviceId;
+        if (!string.IsNullOrEmpty(lockedId) &&
+            DateTimeOffset.UtcNow.UtcTicks < Interlocked.Read(ref _lockedTargetUntilTicks))
+        {
+            return lockedId;
+        }
+        return TryGetDefaultId(enumerator, Role.Console) ?? TryGetDefaultId(enumerator, Role.Multimedia);
+    }
+
+    /// <summary>
+    /// 等待系统 Console + Multimedia 两个播放角色都落到目标设备（通常立即满足）；
+    /// 600ms 内未对齐则补发一次仅播放角色的设置，最长等待约 2.5s，期间若用户发起新切换立即放弃。
+    /// </summary>
+    private bool WaitPlaybackRolesConfirmed(MMDeviceEnumerator controlEnum, string targetId, long seq)
+    {
+        var start = DateTimeOffset.UtcNow;
+        bool reapplied = false;
+        while (!_disposed)
+        {
+            if (Interlocked.Read(ref _switchSeq) != seq) return false;
+
+            var console = TryGetDefaultId(controlEnum, Role.Console);
+            var media = TryGetDefaultId(controlEnum, Role.Multimedia);
+            if (string.Equals(console, targetId, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(media, targetId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            double elapsed = (DateTimeOffset.UtcNow - start).TotalMilliseconds;
+            if (!reapplied && elapsed >= 600)
+            {
+                reapplied = true;
+                PolicyConfigInterop.EnsurePlaybackRolesDefault(targetId);
+                continue;
+            }
+            if (elapsed >= 2500) return false;
+            Thread.Sleep(60);
+        }
+        return false;
+    }
+
     private void AudioWorkerLoop()
     {
         try
@@ -615,14 +794,17 @@ public sealed class AudioDeviceService : IDisposable
             DevicesChanged?.Invoke();
 
             // 3) 预热音量合成器与空间音效，随后立即补做一次设备复核 + 安排开机 2.5s 蓝牙握手稳定复核
-            RefreshMixerOnWorker();
             RefreshSpatialOnWorker(force: true);
+            CacheUpdated?.Invoke();
+            RefreshMixerOnWorker();
             if (RefreshDevicesOnWorker())
             {
                 foreach (var d in _cachedDevices) _knownActiveDeviceIds.Add(d.Id);
                 DevicesChanged?.Invoke();
             }
             CacheUpdated?.Invoke();
+            // 预热所有输出端点的空间音效能力缓存，之后任意切换设备都能 0 COM 瞬时重建空间音效列表
+            PrewarmSpatialCapabilities();
             ScheduleDelayedDeviceRecheck(2500);
 
             int idleSeconds = 0;
@@ -675,24 +857,19 @@ public sealed class AudioDeviceService : IDisposable
                     }
 
                     bool anyCacheChanged = false;
+                    bool devicesChanged = false;
                     if ((flags & RefreshFlags.Devices) != 0)
                     {
                         if (RefreshDevicesOnWorker())
                         {
                             anyCacheChanged = true;
+                            devicesChanged = true;
                         }
                         DevicesChanged?.Invoke();
                     }
 
-                    if ((flags & RefreshFlags.Mixer) != 0)
-                    {
-                        if (RefreshMixerOnWorker())
-                        {
-                            anyCacheChanged = true;
-                        }
-                    }
-
-                    if ((flags & RefreshFlags.Spatial) != 0)
+                    // 空间音效紧随设备之后刷新并立即通知 UI，不再排在耗时的合成器枚举后面
+                    if ((flags & (RefreshFlags.Spatial | RefreshFlags.Devices)) != 0)
                     {
                         if (RefreshSpatialOnWorker(force: (flags & RefreshFlags.ForceSpatial) != 0))
                         {
@@ -703,6 +880,25 @@ public sealed class AudioDeviceService : IDisposable
                     if (anyCacheChanged)
                     {
                         CacheUpdated?.Invoke();
+                        anyCacheChanged = false;
+                    }
+
+                    if ((flags & RefreshFlags.Mixer) != 0)
+                    {
+                        if (RefreshMixerOnWorker())
+                        {
+                            anyCacheChanged = true;
+                        }
+                    }
+
+                    if (anyCacheChanged)
+                    {
+                        CacheUpdated?.Invoke();
+                    }
+
+                    if (devicesChanged)
+                    {
+                        PrewarmSpatialCapabilities();
                     }
                 }
                 catch (Exception ex)
@@ -844,7 +1040,14 @@ public sealed class AudioDeviceService : IDisposable
     private bool RefreshDevicesOnWorker()
     {
         if (_disposed || _enumerator is null) return false;
+        long seq = Interlocked.Read(ref _switchSeq);
         var next = QueryOutputDevicesInternal(_enumerator);
+        // 查询期间用户发起了新的设备切换：本轮结果基于旧默认设备，直接丢弃并重排一次刷新
+        if (Interlocked.Read(ref _switchSeq) != seq)
+        {
+            RequestCoalescedRefresh(RefreshFlags.Devices, debounceMs: 30);
+            return false;
+        }
         if (!DevicesEqual(_cachedDevices, next))
         {
             _cachedDevices = next;
@@ -871,9 +1074,22 @@ public sealed class AudioDeviceService : IDisposable
 
     private bool RefreshSpatialOnWorker(bool force = false)
     {
-        if (_disposed) return false;
-        var next = QuerySpatialSoundInternal(force);
-        if (next is null) return false;
+        if (_disposed || _enumerator is null) return false;
+        long seq = Interlocked.Read(ref _switchSeq);
+        var mmId = ResolveEffectiveDefaultId(_enumerator);
+        if (string.IsNullOrWhiteSpace(mmId)) return false;
+
+        // 默认设备未变且非强制刷新时，跳过 Dolby/DTS SpatialAudio COM 查询
+        if (!force &&
+            _cachedSpatial.Count > 0 &&
+            string.Equals(mmId, _lastSpatialDeviceId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var next = QuerySpatialForDevice(_enumerator, mmId, refreshCaps: force);
+        if (next is null || Interlocked.Read(ref _switchSeq) != seq) return false;
+        _lastSpatialDeviceId = mmId;
         if (!SpatialsEqual(_cachedSpatial, next))
         {
             _cachedSpatial = next;
@@ -881,6 +1097,18 @@ public sealed class AudioDeviceService : IDisposable
             return true;
         }
         return false;
+    }
+
+    /// <summary>为尚未缓存的输出端点预热静态空间音效能力与当前格式（每个约 5~10ms，仅首次）。</summary>
+    private void PrewarmSpatialCapabilities()
+    {
+        if (_disposed || _enumerator is null) return;
+        foreach (var d in _cachedDevices)
+        {
+            if (_disposed) return;
+            if (_spatialCapCache.ContainsKey(d.Id)) continue;
+            try { _ = QuerySpatialForDevice(_enumerator, d.Id, refreshCaps: true); } catch { }
+        }
     }
 
     private static bool DevicesEqual(List<AudioDeviceInfo> a, List<AudioDeviceInfo> b)
@@ -924,23 +1152,7 @@ public sealed class AudioDeviceService : IDisposable
     private List<AudioDeviceInfo> QueryOutputDevicesInternal(MMDeviceEnumerator enumerator)
     {
         var list = new List<AudioDeviceInfo>();
-        string? defaultId = null;
-
-        var lockedId = _lockedTargetDeviceId;
-        if (!string.IsNullOrEmpty(lockedId) &&
-            DateTimeOffset.UtcNow.UtcTicks < Interlocked.Read(ref _lockedTargetUntilTicks))
-        {
-            defaultId = lockedId;
-        }
-        else
-        {
-            try
-            {
-                using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                defaultId = def.ID;
-            }
-            catch { }
-        }
+        string? defaultId = ResolveEffectiveDefaultId(enumerator);
 
         try
         {
@@ -1110,60 +1322,134 @@ public sealed class AudioDeviceService : IDisposable
         }
     }
 
-    private List<SpatialSoundOption>? QuerySpatialSoundInternal(bool force)
+    /// <summary>
+    /// 直接按 MMDevice ID 查询指定输出端点的空间音效列表（不依赖「当前默认设备」，可在切换瞬间针对目标设备查询）：
+    ///   - 静态能力（支持哪些格式、是否允许扬声器全景声）按设备缓存，refreshCaps=true 时重新探测；
+    ///   - 当前格式（DefaultSpatialAudioFormat）每次实时读取（约 1~2ms）。
+    /// </summary>
+    private List<SpatialSoundOption>? QuerySpatialForDevice(MMDeviceEnumerator enumerator, string mmId, bool refreshCaps)
     {
-        var list = new List<SpatialSoundOption>();
+        if (string.IsNullOrWhiteSpace(mmId)) return null;
         try
         {
-            var winrtDeviceId = MediaDevice.GetDefaultAudioRenderId(AudioDeviceRole.Default);
-            if (string.IsNullOrWhiteSpace(winrtDeviceId)) return list;
-
-            // 默认音频设备未变且非强制刷新时，跳过耗时的 Dolby/DTS SpatialAudio COM 查询
-            if (!force &&
-                _cachedSpatial.Count > 0 &&
-                string.Equals(winrtDeviceId, _lastSpatialDeviceId, StringComparison.OrdinalIgnoreCase))
+            var winrtDeviceId = ToWinrtDeviceId(mmId);
+            SpatialAudioDeviceConfiguration? config = null;
+            try { config = SpatialAudioDeviceConfiguration.GetForDeviceId(winrtDeviceId); } catch { }
+            if (config is null || !config.IsSpatialAudioSupported)
             {
-                return null;
+                _spatialCapCache[mmId] = Array.Empty<string>();
+                _spatialLastFormat[mmId] = SpatialFormatOffGuid;
+                return new List<SpatialSoundOption>();
             }
-            _lastSpatialDeviceId = winrtDeviceId;
 
-            var config = SpatialAudioDeviceConfiguration.GetForDeviceId(winrtDeviceId);
-            if (config is null) return list;
-
-            var active = config.ActiveSpatialAudioFormat ?? string.Empty;
-            var isEnabled = !string.IsNullOrEmpty(active);
-
-            list.Add(new SpatialSoundOption(
-                Subtype: string.Empty,
-                DisplayName: "关",
-                IsActive: !isEnabled,
-                IsSupported: true));
-
-            // 仅枚举 Windows 11 系统空间音效下拉列表展示的 4 项标准格式（排除未授权的 DTS:X Ultra 等底层引擎项）
-            var candidates = new (string Subtype, string Name)[]
+            // 优先读取 DefaultSpatialAudioFormat（无音频流活跃时比 ActiveSpatialAudioFormat 更即时），全零 GUID 与空串均代表「关」
+            var currentFormat = config.DefaultSpatialAudioFormat;
+            if (string.IsNullOrWhiteSpace(currentFormat))
             {
-                (SpatialAudioFormatSubtype.DolbyAtmosForSpeakers, "Dolby Atmos for Speakers"),
-                (SpatialAudioFormatSubtype.WindowsSonic, "用于耳机的 Windows Sonic"),
-                (SpatialAudioFormatSubtype.DolbyAtmosForHeadphones, "Dolby Atmos for Headphones"),
-                (SpatialAudioFormatSubtype.DTSHeadphoneX, "DTS Headphone:X"),
-            };
-
-            foreach (var (subtype, name) in candidates)
-            {
-                bool supported = false;
-                try { supported = config.IsSpatialAudioFormatSupported(subtype); } catch { }
-                if (!supported) continue;
-
-                bool selected = isEnabled && string.Equals(active, subtype, StringComparison.OrdinalIgnoreCase);
-                list.Add(new SpatialSoundOption(subtype, name, selected, true));
+                currentFormat = config.ActiveSpatialAudioFormat ?? string.Empty;
             }
+            _spatialLastFormat[mmId] = IsSpatialFormatOff(currentFormat) ? SpatialFormatOffGuid : currentFormat;
+
+            if (refreshCaps || !_spatialCapCache.TryGetValue(mmId, out var caps))
+            {
+                bool allowSpeakerAtmos = IsEndpointEligibleForSpeakerAtmos(enumerator, mmId, winrtDeviceId);
+                var supported = new List<string>(SpatialCandidates.Length);
+                foreach (var (subtype, _) in SpatialCandidates)
+                {
+                    if (string.Equals(subtype, SpatialAudioFormatSubtype.DolbyAtmosForSpeakers, StringComparison.OrdinalIgnoreCase) &&
+                        !allowSpeakerAtmos)
+                    {
+                        continue;
+                    }
+                    bool ok = false;
+                    try { ok = config.IsSpatialAudioFormatSupported(subtype); } catch { }
+                    if (ok) supported.Add(subtype);
+                }
+                caps = supported.ToArray();
+                _spatialCapCache[mmId] = caps;
+            }
+
+            return BuildSpatialOptions(mmId, caps, currentFormat);
         }
         catch (Exception ex)
         {
             _log($"读取空间音效失败：{ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>由设备能力缓存 + 当前格式纯内存构建空间音效列表（0 COM 调用）。</summary>
+    private List<SpatialSoundOption> BuildSpatialOptions(string mmId, string[] caps, string? currentFormat)
+    {
+        var list = new List<SpatialSoundOption>();
+        if (caps.Length == 0 && IsSpatialFormatOff(currentFormat)) return list;
+
+        string winrtDeviceId = ToWinrtDeviceId(mmId);
+        bool isOff = IsSpatialFormatOff(currentFormat);
+        list.Add(new SpatialSoundOption(Subtype: string.Empty, DisplayName: "关", IsActive: isOff, IsSupported: true));
+
+        foreach (var (subtype, name) in SpatialCandidates)
+        {
+            bool isCurrent = !isOff && string.Equals(currentFormat, subtype, StringComparison.OrdinalIgnoreCase);
+            bool inCaps = caps.Contains(subtype, StringComparer.OrdinalIgnoreCase);
+            if (!inCaps && !isCurrent) continue;
+            if (!isCurrent && _unsupportedSpatialPairs.ContainsKey($"{winrtDeviceId}||{subtype}")) continue;
+            list.Add(new SpatialSoundOption(subtype, name, isCurrent, true));
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// 判定指定输出端点是否真正支持「Dolby Atmos for Speakers」：
+    ///   - 耳机/耳麦（Headphone）、蓝牙音频（BTH*）、显示器/HDMI 数字音频（DisplayAudio）及虚拟声卡（ROOT/SWD/USB）一律不支持；
+    ///   - 若端点上存在 Dolby DAX3 驱动写入的扬声器支持属性（PkeyDolbyDaxSpeakerSupported），严格以其非 0 值为准。
+    /// </summary>
+    private bool IsEndpointEligibleForSpeakerAtmos(MMDeviceEnumerator enumerator, string mmId, string winrtDeviceId)
+    {
+        if (_unsupportedSpatialPairs.ContainsKey($"{winrtDeviceId}||{SpatialAudioFormatSubtype.DolbyAtmosForSpeakers}"))
+        {
+            return false;
         }
 
-        return list;
+        try
+        {
+            using var dev = enumerator.GetDevice(mmId);
+            var devInfo = BuildDeviceInfo(dev, mmId, isDefault: false);
+            if (devInfo.Kind != AudioOutputKind.Speaker || devInfo.IsBluetooth)
+            {
+                return false;
+            }
+
+            var props = dev.Properties;
+            if (props.Contains(PkeyDeviceEnumeratorName))
+            {
+                var enumName = (props[PkeyDeviceEnumeratorName].Value?.ToString() ?? "").Trim();
+                if (enumName.Equals("ROOT", StringComparison.OrdinalIgnoreCase) ||
+                    enumName.Equals("SWD", StringComparison.OrdinalIgnoreCase) ||
+                    enumName.Equals("USB", StringComparison.OrdinalIgnoreCase) ||
+                    enumName.Contains("BTH", StringComparison.OrdinalIgnoreCase) ||
+                    enumName.Contains("Bluetooth", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            if (props.Contains(PkeyDolbyDaxSpeakerSupported))
+            {
+                return Convert.ToInt32(props[PkeyDolbyDaxSpeakerSupported].Value ?? 0) != 0;
+            }
+
+            if (props.Contains(PkeyDolbySpeakerEndpointFlag))
+            {
+                return Convert.ToInt32(props[PkeyDolbySpeakerEndpointFlag].Value ?? 0) != 0;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private AudioDeviceInfo BuildDeviceInfo(MMDevice dev, string deviceId, bool isDefault)
@@ -1303,7 +1589,7 @@ public sealed class AudioDeviceService : IDisposable
     {
         if (_disposed) return;
         _resetMeterFlag = true;
-        RequestCoalescedRefresh(RefreshFlags.All, debounceMs: 70);
+        RequestCoalescedRefresh(RefreshFlags.All | RefreshFlags.ForceSpatial, debounceMs: 70);
         ScheduleDelayedDeviceRecheck(1000);
     }
 
@@ -1314,7 +1600,7 @@ public sealed class AudioDeviceService : IDisposable
             key.formatId == PkeyDeviceInterfaceFriendlyName.formatId ||
             key.formatId == PkeyEndpointFormFactor.formatId)
         {
-            RequestCoalescedRefresh(RefreshFlags.Devices, debounceMs: 220);
+            RequestCoalescedRefresh(RefreshFlags.Devices, debounceMs: 120);
         }
     }
 

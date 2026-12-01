@@ -142,13 +142,19 @@ public sealed class SpotlightMediaCard : UserControl
     private readonly Button _nextBtn;
     private readonly FontIcon _playPauseGlyph;
 
-    // 左对齐闹钟 + 弹出菜单
+    // 左对齐闹钟 + 弹出菜单（带快速向上弹出/反向向下收回动画）
     private readonly FontIcon _alarmGlyph;
     private readonly Border _alarmInlineBadge;
     private readonly TextBlock _alarmInlineText;
     private readonly Border _alarmPopup;
     private readonly StackPanel _alarmPopupList;
+    private readonly CompositeTransform _alarmPopupTx = new();
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer? _popupAnimTimer;
     private bool _alarmPopupOpen;
+    private double _alarmPopupProgress;
+    private double _alarmAnimFrom;
+    private double _alarmAnimTarget;
+    private DateTimeOffset _alarmAnimStartUtc;
     private bool _hasTimer;
     private TimeSpan _timerRemaining;
 
@@ -625,32 +631,44 @@ public sealed class SpotlightMediaCard : UserControl
         progressRow.Children.Add(_progressHitArea);
         progressRow.Children.Add(_durationText);
 
-        // ==================== 5. 卡片内分实例定时暂停弹出菜单（带滚动适配） ====================
-        _alarmPopupList = new StackPanel { Spacing = 2, Padding = new Thickness(5) };
+        // ==================== 5. 卡片内分实例定时暂停弹出菜单（统一 5px 按钮间距 + 快速上下弹出收回） ====================
+        _alarmPopupList = new StackPanel { Spacing = 1, Padding = new Thickness(5, 4, 5, 4) };
         var alarmScroll = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            MaxHeight = 128,
+            MaxHeight = 118,
             Content = _alarmPopupList,
         };
         _alarmPopup = new Border
         {
-            Width = 156,
-            MaxHeight = 132,
+            Width = 160,
+            MaxHeight = 120,
             Height = 0,
             Opacity = 0,
             IsHitTestVisible = false,
-            CornerRadius = new CornerRadius(10),
+            CornerRadius = new CornerRadius(12),
             Background = _popupBgBrush,
             BorderBrush = _subtleBorderBrush,
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(14, 0, 0, 52),
+            Margin = new Thickness(16, 0, 0, 67),
+            RenderTransformOrigin = new Point(0.5, 1.0),
+            RenderTransform = _alarmPopupTx,
+            Shadow = new ThemeShadow(),
+            Translation = new System.Numerics.Vector3(0, 0, 28),
             Child = alarmScroll,
         };
         _alarmPopup.Tapped += (_, e) => e.Handled = true;
+
+        _popupAnimTimer = DispatcherQueue?.CreateTimer();
+        if (_popupAnimTimer is not null)
+        {
+            _popupAnimTimer.Interval = TimeSpan.FromMilliseconds(16);
+            _popupAnimTimer.IsRepeating = true;
+            _popupAnimTimer.Tick += (_, _) => OnAlarmPopupAnimTick();
+        }
 
         var contentGrid = new Grid
         {
@@ -1142,32 +1160,85 @@ public sealed class SpotlightMediaCard : UserControl
         RebuildAlarmPopup();
         _alarmPopupOpen = true;
         _alarmPopup.Height = double.NaN;
-        _alarmPopup.Opacity = 1;
         _alarmPopup.IsHitTestVisible = true;
+        _alarmAnimFrom = _alarmPopupProgress;
+        _alarmAnimTarget = 1.0;
+        _alarmAnimStartUtc = DateTimeOffset.UtcNow;
+        if (_popupAnimTimer is not null)
+        {
+            if (!_popupAnimTimer.IsRunning) _popupAnimTimer.Start();
+        }
+        else
+        {
+            _alarmPopupProgress = 1;
+            ApplyAlarmPopupVisual(1);
+        }
     }
 
-    public void CloseAlarmPopup()
+    public void CloseAlarmPopup(bool immediate = false)
     {
         _sourceClickTimer?.Stop();
         _lastSourceClickAt = DateTimeOffset.MinValue;
-        if (!_alarmPopupOpen) return;
+        if (!_alarmPopupOpen && !immediate) return;
         _alarmPopupOpen = false;
-        _alarmPopup.Opacity = 0;
-        _alarmPopup.Height = 0;
         _alarmPopup.IsHitTestVisible = false;
+        if (immediate || _popupAnimTimer is null)
+        {
+            _popupAnimTimer?.Stop();
+            _alarmPopupProgress = 0;
+            _alarmAnimFrom = 0;
+            _alarmAnimTarget = 0;
+            ApplyAlarmPopupVisual(0);
+            return;
+        }
+        _alarmAnimFrom = _alarmPopupProgress;
+        _alarmAnimTarget = 0.0;
+        _alarmAnimStartUtc = DateTimeOffset.UtcNow;
+        if (!_popupAnimTimer.IsRunning) _popupAnimTimer.Start();
+    }
+
+    private void OnAlarmPopupAnimTick()
+    {
+        double durationMs = _alarmAnimTarget > _alarmAnimFrom ? 95.0 : 75.0;
+        double t = Math.Clamp((DateTimeOffset.UtcNow - _alarmAnimStartUtc).TotalMilliseconds / durationMs, 0.0, 1.0);
+        double ease = 1.0 - Math.Pow(1.0 - t, 3);
+        _alarmPopupProgress = _alarmAnimFrom + (_alarmAnimTarget - _alarmAnimFrom) * ease;
+        if (t >= 1.0)
+        {
+            _alarmPopupProgress = _alarmAnimTarget;
+            ApplyAlarmPopupVisual(_alarmPopupProgress);
+            _popupAnimTimer?.Stop();
+            return;
+        }
+        ApplyAlarmPopupVisual(_alarmPopupProgress);
+    }
+
+    private void ApplyAlarmPopupVisual(double p)
+    {
+        if (p <= 0.004)
+        {
+            _alarmPopup.Opacity = 0;
+            _alarmPopup.Height = 0;
+            _alarmPopup.IsHitTestVisible = false;
+            _alarmPopupTx.ScaleX = 1.0;
+            _alarmPopupTx.ScaleY = 0.78;
+            _alarmPopupTx.TranslateY = 14;
+            return;
+        }
+        _alarmPopup.Height = double.NaN;
+        _alarmPopupTx.ScaleX = 1.0;
+        _alarmPopupTx.ScaleY = 0.78 + 0.22 * p;
+        _alarmPopupTx.TranslateY = 14.0 * (1.0 - p);
+        _alarmPopup.Opacity = Math.Clamp(p * 1.12, 0, 1);
     }
 
     private void RebuildAlarmPopup()
     {
         _alarmPopupList.Children.Clear();
-        _alarmPopupList.Children.Add(new TextBlock
-        {
-            Text = "定时暂停此实例",
-            FontSize = 10.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = _mutedBrush,
-            Margin = new Thickness(6, 2, 6, 4),
-        });
+
+        var selBg = new SolidColorBrush(_theme.IsLight
+            ? Color.FromArgb(26, 14, 165, 233)
+            : Color.FromArgb(38, 56, 189, 248));
 
         foreach (var (label, mins) in new (string, int)[]
         {
@@ -1179,33 +1250,47 @@ public sealed class SpotlightMediaCard : UserControl
         })
         {
             int m = mins;
-            bool isCancel = m == 0;
-            var btn = new Button
+            bool highlightCancel = m == 0 && _hasTimer;
+            var baseBg = highlightCancel ? selBg : new SolidColorBrush(Colors.Transparent);
+            var rowItem = new Border
             {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Left,
-                Padding = new Thickness(8, 5, 8, 5),
-                Background = new SolidColorBrush(Colors.Transparent),
+                Height = 23,
+                Padding = new Thickness(8, 0, 8, 0),
+                Background = baseBg,
                 BorderBrush = new SolidColorBrush(Colors.Transparent),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(7),
-                Content = new TextBlock
+                CornerRadius = new CornerRadius(6),
+                Child = new TextBlock
                 {
-                    Text = isCancel && _hasTimer ? $"关闭定时（剩 {FormatTime(_timerRemaining)}）" : label,
+                    Text = highlightCancel ? $"关闭定时（剩 {FormatTime(_timerRemaining)}）" : label,
                     FontSize = 11.5,
-                    Foreground = isCancel && _hasTimer ? _accentCyanBrush : _textBrush,
+                    FontWeight = highlightCancel ? FontWeights.SemiBold : FontWeights.Normal,
+                    Foreground = highlightCancel ? _accentCyanBrush : _textBrush,
                     TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, -1, 0, 0),
                 },
             };
-            btn.PointerEntered += (_, _) => { btn.Background = _hoverFillBrush; btn.BorderBrush = _hoverBorderBrush; };
-            btn.PointerExited += (_, _) => { btn.Background = new SolidColorBrush(Colors.Transparent); btn.BorderBrush = new SolidColorBrush(Colors.Transparent); };
-            btn.Tapped += (_, e) => e.Handled = true;
-            btn.Click += (_, _) =>
+            rowItem.PointerEntered += (_, _) =>
             {
+                rowItem.Background = highlightCancel ? selBg : _hoverFillBrush;
+                rowItem.BorderBrush = highlightCancel
+                    ? new SolidColorBrush(Color.FromArgb(130, 56, 189, 248))
+                    : _hoverBorderBrush;
+            };
+            rowItem.PointerExited += (_, _) =>
+            {
+                rowItem.Background = baseBg;
+                rowItem.BorderBrush = new SolidColorBrush(Colors.Transparent);
+            };
+            rowItem.PointerPressed += (_, e) => e.Handled = true;
+            rowItem.Tapped += (_, e) =>
+            {
+                e.Handled = true;
                 SetSleepTimerRequested?.Invoke(_instanceId, m);
                 CloseAlarmPopup();
             };
-            _alarmPopupList.Children.Add(btn);
+            _alarmPopupList.Children.Add(rowItem);
         }
     }
 

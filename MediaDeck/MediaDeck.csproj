@@ -37,6 +37,7 @@
 
   <ItemGroup>
     <None Update="plugin.json" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="logo.png" LogicalName="MediaDeck.logo.png" />
   </ItemGroup>
 
   <!-- 构建后自动拷进宿主 plugins\media-deck\（排除宿主自带运行时） -->

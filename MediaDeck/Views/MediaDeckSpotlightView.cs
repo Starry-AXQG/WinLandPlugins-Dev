@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.InteropServices.WindowsRuntime;
 using MediaDeck.Services;
 using Microsoft.UI;
@@ -19,19 +20,29 @@ namespace MediaDeck.Views;
 
 /// <summary>
 /// 「声枢」现代化聚光卡（支持宽松双页视图与紧凑单页视图）：
-///   - 宽松视图（默认）：
-///       · 标题栏居中显示页面指示器，右侧为「刷新」+「下一页/上一页」按钮；
-///       · 点击翻页按钮、点击指示器或在标题栏区域滚动滚轮均可平滑翻页（下方控制区滚轮保持正常列表滚动）；
-///       · 首页完整展示三列音频控制容器，第二页完整展示全部媒体播放实例卡片；每次打开固定回到首页。
-///   - 紧凑视图（设置可选）：
-///       · 单页上下同时展示三列音频控制容器与可滚动媒体播放实例列表。
+///   - 左上角品牌图标使用项目官方 logo.png；
+///   - 第 1 页保留三列顶部环境散射光，列标题采用与散射光同色的简约线性图标；
+///   - 音频输出设备条目统一使用与文本同色的线性图标（不含蓝牙角标）；
+///   - 空间音效条目采用品牌标志（Windows 11 窗户徽标 / Dolby Access 图标 / DTS Sound Unbound 程序图标）；
+///   - 全条目光学垂直居中，悬停具备悬浮阴影反馈，已选条目悬停保持并加深高亮颜色。
 /// </summary>
 public sealed class MediaDeckSpotlightView : UserControl
 {
+    private const string DolbyAccessAumid = "DolbyLaboratories.DolbyAccess_rz1tebttyb220!App";
+    private const string DtsSoundUnboundAumid = "DTSInc.DTSSoundUnbound_t5j2fzbtdg37r!App";
+
     // Quietify SVG 动画关键帧（viewBox 0 0 135 140）
     private static readonly double[] WaveHeights = [120, 110, 100, 90, 80, 70, 60, 50, 40, 140, 120];
     private static readonly double[] WaveYs = [10, 15, 20, 25, 30, 35, 40, 45, 50, 0, 10];
     private static readonly double[] BarPhaseOffsets = [0.50, 0.25, 0.00, 0.25, 0.50];
+
+    // 三列顶部环境散射光主色（左：晴空蓝，中：翡翠青，右：极光紫）
+    private static readonly Color SkyLight = Color.FromArgb(255, 56, 189, 248);
+    private static readonly Color SkyDark = Color.FromArgb(255, 2, 132, 199);
+    private static readonly Color TealLight = Color.FromArgb(255, 45, 212, 191);
+    private static readonly Color TealDark = Color.FromArgb(255, 13, 148, 136);
+    private static readonly Color VioletLight = Color.FromArgb(255, 192, 132, 252);
+    private static readonly Color VioletDark = Color.FromArgb(255, 124, 58, 237);
 
     private sealed class QuietifyBadgeController
     {
@@ -51,6 +62,8 @@ public sealed class MediaDeckSpotlightView : UserControl
     private readonly DispatcherQueueTimer _pageAnimTimer;
     private readonly DispatcherQueueTimer _hintDelayTimer;
     private readonly Dictionary<string, BitmapImage> _appIconBitmaps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, BitmapImage> _brandIconBitmaps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _brandIconProbed = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<QuietifyBadgeController> _activeBadges = [];
     private readonly Dictionary<string, SpotlightMediaCard> _mediaCards = new(StringComparer.OrdinalIgnoreCase);
 
@@ -61,22 +74,39 @@ public sealed class MediaDeckSpotlightView : UserControl
     private readonly SolidColorBrush _paneBgBrush = new();
     private readonly SolidColorBrush _paneBorderBrush = new();
     private readonly SolidColorBrush _itemBgBrush = new();
-    private readonly SolidColorBrush _itemSelectedBgBrush = new();
+    private readonly SolidColorBrush _itemBorderBrush = new();
     private readonly SolidColorBrush _itemHoverBrush = new();
-    private readonly SolidColorBrush _dividerBrush = new();
+    private readonly SolidColorBrush _itemHoverBorderBrush = new();
+    private readonly SolidColorBrush _trackBgBrush = new();
     private readonly SolidColorBrush _hintBgBrush = new();
     private readonly SolidColorBrush _accentSoftBgBrush = new();
-    private readonly SolidColorBrush _accentBrush = new(Color.FromArgb(255, 14, 165, 233));
-    private readonly SolidColorBrush _btBlueBrush = new(Color.FromArgb(255, 24, 132, 255));
+    private readonly SolidColorBrush _accentBrush = new(Color.FromArgb(255, 56, 189, 248));
+    private readonly SolidColorBrush _coralMutedTextBrush = new(Color.FromArgb(255, 251, 113, 133));
     private readonly SolidColorBrush _whiteBrush = new(Colors.White);
 
+    // 三列顶部环境散射光渐变停止点与列标题图标底色
+    private readonly GradientStop _devicesAmbientStop = new() { Offset = 0.0 };
+    private readonly GradientStop _mixerAmbientStop = new() { Offset = 0.0 };
+    private readonly GradientStop _spatialAmbientStop = new() { Offset = 0.0 };
+    private readonly SolidColorBrush _devicesHeaderIconBg = new();
+    private readonly SolidColorBrush _mixerHeaderIconBg = new();
+    private readonly SolidColorBrush _spatialHeaderIconBg = new();
+
+    // 三列列表容器与真实阴影接收层
     private readonly StackPanel _devicesPanel;
     private readonly StackPanel _mixerPanel;
     private readonly StackPanel _spatialPanel;
+    private readonly Grid _devicesShadowReceiver = new() { IsHitTestVisible = false };
+    private readonly Grid _mixerShadowReceiver = new() { IsHitTestVisible = false };
+    private readonly Grid _spatialShadowReceiver = new() { IsHitTestVisible = false };
+
     private readonly StackPanel _mediaCardsPanel;
     private readonly TextBlock _mediaCountBadgeText;
 
     // 布局与翻页控件
+    private readonly Grid _headerShadowReceiver = new() { IsHitTestVisible = false };
+    private readonly Image _brandLogoImage;
+    private readonly FontIcon _brandLogoFallback;
     private readonly Grid _bodyGrid;
     private readonly RowDefinition _audioRowDef;
     private readonly RowDefinition _mediaRowDef;
@@ -85,7 +115,7 @@ public sealed class MediaDeckSpotlightView : UserControl
     private readonly Border _pageDotsHost;
     private readonly Border _pageDot0;
     private readonly Border _pageDot1;
-    private readonly Button _pageSwitchBtn;
+    private readonly Grid _pageSwitchHost;
     private readonly FontIcon _pageSwitchLeftGlyph;
     private readonly TextBlock _pageSwitchLabel;
     private readonly FontIcon _pageSwitchRightGlyph;
@@ -140,23 +170,31 @@ public sealed class MediaDeckSpotlightView : UserControl
         ApplyThemeColors();
         _theme.Changed += OnThemeChanged;
 
-        // ==================== 顶部栏：左侧品牌 + 中间页面指示器 + 右侧刷新与翻页 ====================
-        var brandBadge = new Border
+        // ==================== 顶部栏：项目官方 logo.png + 标题 + 居中页面指示器 + 右侧胶囊按钮 ====================
+        _brandLogoImage = new Image
         {
-            Width = 30,
-            Height = 30,
-            CornerRadius = new CornerRadius(10),
-            Background = _accentSoftBgBrush,
+            Width = 34,
+            Height = 34,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Child = new FontIcon
-            {
-                Glyph = "\uE8D6",
-                FontSize = 15,
-                Foreground = _accentBrush,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
         };
+        _brandLogoFallback = new FontIcon
+        {
+            Glyph = "\uE8D6",
+            FontSize = 16,
+            Foreground = _accentBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var brandHost = new Grid
+        {
+            Width = 34,
+            Height = 34,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { _brandLogoFallback, _brandLogoImage },
+        };
+        LoadEmbeddedProjectLogoAsync();
 
         var titleStack = new StackPanel
         {
@@ -170,12 +208,14 @@ public sealed class MediaDeckSpotlightView : UserControl
                     FontSize = 15.5,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = _textBrush,
+                    Margin = new Thickness(0, -1, 0, 0),
                 },
                 new TextBlock
                 {
                     Text = "媒体与音频控制中心",
                     FontSize = 11,
                     Foreground = _mutedBrush,
+                    Margin = new Thickness(0, -1, 0, 0),
                 },
             },
         };
@@ -186,10 +226,10 @@ public sealed class MediaDeckSpotlightView : UserControl
             Spacing = 10,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Left,
-            Children = { brandBadge, titleStack },
+            Children = { brandHost, titleStack },
         };
 
-        // 顶部居中页面指示器（宽松视图可见）
+        // 顶部居中页面指示器
         _pageDot0 = new Border
         {
             Width = 18,
@@ -229,74 +269,53 @@ public sealed class MediaDeckSpotlightView : UserControl
         };
         AttachCursorHint(_pageDotsHost, () => "点击指示器或在标题栏滚动滚轮切换页面（音频控制 / 媒体实例）");
 
-        // 刷新按钮（在宽松视图下位于翻页按钮左侧）
-        var refreshBtn = new Button
+        // 刷新按钮
+        var refreshContent = new StackPanel
         {
-            Padding = new Thickness(10, 5, 10, 5),
-            CornerRadius = new CornerRadius(10),
-            Background = _itemBgBrush,
-            BorderBrush = _paneBorderBrush,
-            BorderThickness = new Thickness(1),
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
             VerticalAlignment = VerticalAlignment.Center,
-            Content = new StackPanel
+            Children =
             {
-                Orientation = Orientation.Horizontal,
-                Spacing = 5,
-                Children =
-                {
-                    new FontIcon { Glyph = "\uE72C", FontSize = 12, Foreground = _textBrush, VerticalAlignment = VerticalAlignment.Center },
-                    new TextBlock { Text = "刷新", FontSize = 11.5, Foreground = _textBrush, VerticalAlignment = VerticalAlignment.Center },
-                },
+                new FontIcon { Glyph = "\uE72C", FontSize = 11.5, Foreground = _textBrush, VerticalAlignment = VerticalAlignment.Center },
+                CreateCenteredText("刷新", 11.5, FontWeights.Medium, _textBrush),
             },
         };
-        refreshBtn.PointerEntered += (_, _) => refreshBtn.Background = _itemHoverBrush;
-        refreshBtn.PointerExited += (_, _) => refreshBtn.Background = _itemBgBrush;
-        refreshBtn.Click += (_, _) => _audioService.RequestRefreshAll();
+        var refreshBtn = CreateHeaderPillButton(
+            refreshContent,
+            isAccent: false,
+            onClick: () => _audioService.RequestRefreshAll());
         AttachCursorHint(refreshBtn, () => "立即刷新音频输出设备、音量合成器与空间音效");
 
-        // 下一页 / 上一页按钮（宽松视图可见）
+        // 下一页 / 上一页按钮
         _pageSwitchLeftGlyph = new FontIcon
         {
             Glyph = "\uE76B",
-            FontSize = 11,
+            FontSize = 10.5,
             Foreground = _accentBrush,
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed,
         };
-        _pageSwitchLabel = new TextBlock
-        {
-            Text = "下一页",
-            FontSize = 11.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = _accentBrush,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
+        _pageSwitchLabel = CreateCenteredText("下一页", 11.5, FontWeights.SemiBold, _accentBrush);
         _pageSwitchRightGlyph = new FontIcon
         {
             Glyph = "\uE76C",
-            FontSize = 11,
+            FontSize = 10.5,
             Foreground = _accentBrush,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        _pageSwitchBtn = new Button
+        var switchContent = new StackPanel
         {
-            Padding = new Thickness(10, 5, 10, 5),
-            CornerRadius = new CornerRadius(10),
-            Background = _accentSoftBgBrush,
-            BorderBrush = _paneBorderBrush,
-            BorderThickness = new Thickness(1),
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
             VerticalAlignment = VerticalAlignment.Center,
-            Content = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 5,
-                Children = { _pageSwitchLeftGlyph, _pageSwitchLabel, _pageSwitchRightGlyph },
-            },
+            Children = { _pageSwitchLeftGlyph, _pageSwitchLabel, _pageSwitchRightGlyph },
         };
-        _pageSwitchBtn.PointerEntered += (_, _) => _pageSwitchBtn.Background = _itemSelectedBgBrush;
-        _pageSwitchBtn.PointerExited += (_, _) => _pageSwitchBtn.Background = _accentSoftBgBrush;
-        _pageSwitchBtn.Click += (_, _) => SwitchPage(_currentPage == 0 ? 1 : 0, animate: true);
-        AttachCursorHint(_pageSwitchBtn, () => _currentPage == 0 ? "切换到第 2 页：查看全部媒体播放实例" : "返回第 1 页：音频输出、音量合成器与空间音效");
+        _pageSwitchHost = CreateHeaderPillButton(
+            switchContent,
+            isAccent: true,
+            onClick: () => SwitchPage(_currentPage == 0 ? 1 : 0, animate: true));
+        AttachCursorHint(_pageSwitchHost, () => _currentPage == 0 ? "切换到第 2 页：查看全部媒体播放实例" : "返回第 1 页：音频输出、音量合成器与空间音效");
 
         var headerRight = new StackPanel
         {
@@ -304,32 +323,61 @@ public sealed class MediaDeckSpotlightView : UserControl
             Spacing = 8,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Right,
-            Children = { refreshBtn, _pageSwitchBtn },
+            Children = { refreshBtn, _pageSwitchHost },
         };
 
         var headerGrid = new Grid
         {
-            Background = new SolidColorBrush(Colors.Transparent), // 让整个标题栏区域均可响应滚轮翻页
-            Children = { headerLeft, _pageDotsHost, headerRight },
+            Background = new SolidColorBrush(Colors.Transparent),
+            Children = { _headerShadowReceiver, headerLeft, _pageDotsHost, headerRight },
         };
         headerGrid.PointerWheelChanged += OnHeaderPointerWheelChanged;
 
-        // ==================== 第 1 页 / 上半区：三列独立现代音频控制容器 ====================
-        _devicesPanel = new StackPanel { Spacing = 4 };
-        _mixerPanel = new StackPanel { Spacing = 4 };
-        _spatialPanel = new StackPanel { Spacing = 4 };
+        // ==================== 第 1 页 / 上半区：三列保留顶部环境散射光 + 同色线性标题图标 ====================
+        _devicesPanel = new StackPanel { Spacing = 5, Padding = new Thickness(3, 2, 5, 6) };
+        _mixerPanel = new StackPanel { Spacing = 5, Padding = new Thickness(3, 2, 5, 6) };
+        _spatialPanel = new StackPanel { Spacing = 5, Padding = new Thickness(3, 2, 5, 6) };
 
-        var colDevices = BuildColumnCard("音频输出设备", "\uE7F6", _devicesPanel, "ms-settings:sound", "打开 Windows 音频输出设备设置");
-        var colMixer = BuildColumnCard("音量合成器", "\uE995", _mixerPanel, "ms-settings:apps-volume", "打开 Windows 音量合成器设置");
-        var colSpatial = BuildColumnCard("空间音效", "\uE909", _spatialPanel, "ms-settings:sound-defaultoutputproperties", "打开 Windows 空间音效设置");
+        var colDevices = BuildColumnCard(
+            title: "音频输出设备",
+            glyph: "\uE7F6",
+            accentColor: SkyLight,
+            headerIconBg: _devicesHeaderIconBg,
+            ambientStop: _devicesAmbientStop,
+            shadowReceiver: _devicesShadowReceiver,
+            listPanel: _devicesPanel,
+            settingsUri: "ms-settings:sound",
+            settingsTooltip: "打开 Windows 音频输出设备设置");
+
+        var colMixer = BuildColumnCard(
+            title: "音量合成器",
+            glyph: "\uE995",
+            accentColor: TealLight,
+            headerIconBg: _mixerHeaderIconBg,
+            ambientStop: _mixerAmbientStop,
+            shadowReceiver: _mixerShadowReceiver,
+            listPanel: _mixerPanel,
+            settingsUri: "ms-settings:apps-volume",
+            settingsTooltip: "打开 Windows 音量合成器设置");
+
+        var colSpatial = BuildColumnCard(
+            title: "空间音效",
+            glyph: "\uE909",
+            accentColor: VioletLight,
+            headerIconBg: _spatialHeaderIconBg,
+            ambientStop: _spatialAmbientStop,
+            shadowReceiver: _spatialShadowReceiver,
+            listPanel: _spatialPanel,
+            settingsUri: "ms-settings:sound-defaultoutputproperties",
+            settingsTooltip: "打开 Windows 空间音效设置");
 
         _columnsGrid = new Grid
         {
             ColumnSpacing = 12,
         };
-        _columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.08, GridUnitType.Star) });
-        _columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.32, GridUnitType.Star) });
-        _columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.92, GridUnitType.Star) });
+        _columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.06, GridUnitType.Star) });
+        _columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.30, GridUnitType.Star) });
+        _columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.96, GridUnitType.Star) });
 
         Grid.SetColumn(colDevices, 0);
         Grid.SetColumn(colMixer, 1);
@@ -339,18 +387,12 @@ public sealed class MediaDeckSpotlightView : UserControl
         _columnsGrid.Children.Add(colSpatial);
 
         // ==================== 第 2 页 / 下半区：全部媒体播放实例（一行一张，可滚动） ====================
-        _mediaCountBadgeText = new TextBlock
-        {
-            Text = "0 个实例",
-            FontSize = 11,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = _accentBrush,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
+        _mediaCountBadgeText = CreateCenteredText("0 个实例", 11, FontWeights.SemiBold, _accentBrush);
         var countBadge = new Border
         {
+            Height = 20,
             CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(8, 2, 8, 2),
+            Padding = new Thickness(8, 0, 8, 0),
             Background = _accentSoftBgBrush,
             VerticalAlignment = VerticalAlignment.Center,
             Child = _mediaCountBadgeText,
@@ -364,14 +406,7 @@ public sealed class MediaDeckSpotlightView : UserControl
             Children =
             {
                 new FontIcon { Glyph = "\uE8D6", FontSize = 13, Foreground = _accentBrush, VerticalAlignment = VerticalAlignment.Center },
-                new TextBlock
-                {
-                    Text = "媒体播放实例",
-                    FontSize = 13,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = _textBrush,
-                    VerticalAlignment = VerticalAlignment.Center,
-                },
+                CreateCenteredText("媒体播放实例", 13, FontWeights.SemiBold, _textBrush),
                 countBadge,
             },
         };
@@ -492,7 +527,6 @@ public sealed class MediaDeckSpotlightView : UserControl
         Loaded += (_, _) =>
         {
             _isLoaded = true;
-            // 每次打开聚光卡都固定显示首页，并后台即时校验一次输出设备与合成器缓存
             ApplyLayoutMode(resetToHomePage: true);
             RenderChangedSectionsFromCache();
             RefreshMediaInstances();
@@ -505,9 +539,41 @@ public sealed class MediaDeckSpotlightView : UserControl
         Unloaded += (_, _) => OnHostClosed();
     }
 
+    private async void LoadEmbeddedProjectLogoAsync()
+    {
+        try
+        {
+            using var resStream = typeof(MediaDeckSpotlightView).Assembly.GetManifestResourceStream("MediaDeck.logo.png");
+            if (resStream is null) return;
+
+            byte[] bytes = new byte[resStream.Length];
+            int offset = 0;
+            while (offset < bytes.Length)
+            {
+                int read = await resStream.ReadAsync(bytes.AsMemory(offset, bytes.Length - offset));
+                if (read <= 0) break;
+                offset += read;
+            }
+
+            using var winrtStream = new InMemoryRandomAccessStream();
+            await winrtStream.WriteAsync(bytes.AsBuffer(0, offset));
+            winrtStream.Seek(0);
+
+            var bmp = new BitmapImage { DecodePixelWidth = 72 };
+            await bmp.SetSourceAsync(winrtStream);
+            _brandLogoImage.Source = bmp;
+            _brandLogoFallback.Opacity = 0;
+        }
+        catch
+        {
+            _brandLogoFallback.Opacity = 1;
+        }
+    }
+
     public void OnHostClosed()
     {
         _isLoaded = false;
+        _isDraggingSlider = false;
         _timer.Stop();
         _waveTimer.Stop();
         _cardVisualTimer.Stop();
@@ -515,7 +581,7 @@ public sealed class MediaDeckSpotlightView : UserControl
         _hintDelayTimer.Stop();
         foreach (var card in _mediaCards.Values)
         {
-            card.CloseAlarmPopup();
+            card.CloseAlarmPopup(immediate: true);
         }
         HideHint();
     }
@@ -553,22 +619,20 @@ public sealed class MediaDeckSpotlightView : UserControl
 
         if (_compactView)
         {
-            // 紧凑视图：隐藏页面指示器与翻页按钮，同屏上下展示三列音频控制与媒体实例列表
             _pageDotsHost.Visibility = Visibility.Collapsed;
-            _pageSwitchBtn.Visibility = Visibility.Collapsed;
+            _pageSwitchHost.Visibility = Visibility.Collapsed;
 
             _bodyGrid.RowSpacing = 12;
             _audioRowDef.Height = GridLength.Auto;
             _mediaRowDef.Height = new GridLength(1, GridUnitType.Star);
-            _columnsGrid.Height = 236;
+            _columnsGrid.Height = 246;
             _columnsGrid.Visibility = Visibility.Visible;
             _mediaSection.Visibility = Visibility.Visible;
         }
         else
         {
-            // 宽松视图：顶部居中页面指示器 + 翻页按钮，每页独立占满整个主体区域
             _pageDotsHost.Visibility = Visibility.Visible;
-            _pageSwitchBtn.Visibility = Visibility.Visible;
+            _pageSwitchHost.Visibility = Visibility.Visible;
 
             _bodyGrid.RowSpacing = 0;
             _columnsGrid.Height = double.NaN;
@@ -608,7 +672,7 @@ public sealed class MediaDeckSpotlightView : UserControl
         HideHint();
         foreach (var card in _mediaCards.Values)
         {
-            card.CloseAlarmPopup();
+            card.CloseAlarmPopup(immediate: true);
         }
         ApplySpaciousPageVisibility();
 
@@ -764,7 +828,7 @@ public sealed class MediaDeckSpotlightView : UserControl
     private void OnCardVisualTick()
     {
         if (!_isLoaded || _mediaCards.Count == 0) return;
-        if (!_compactView && _currentPage != 1) return; // 宽松视图停在首页时跳过第二页卡片动画，零额外开销
+        if (!_compactView && _currentPage != 1) return;
         var peak = _audioService.GetCurrentAudioPeak();
         foreach (var card in _mediaCards.Values)
         {
@@ -802,25 +866,139 @@ public sealed class MediaDeckSpotlightView : UserControl
         }
     }
 
+    // ==================== 简约现代列容器 + 散射光同色线性图标 + 悬浮阴影卡片 ====================
+
+    private static TextBlock CreateCenteredText(string text, double fontSize, Windows.UI.Text.FontWeight weight, Brush foreground)
+        => new()
+        {
+            Text = text,
+            FontSize = fontSize,
+            FontWeight = weight,
+            Foreground = foreground,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            LineHeight = Math.Ceiling(fontSize * 1.32),
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, -1, 0, 0),
+        };
+
+    private Grid CreateHeaderPillButton(UIElement content, bool isAccent, Action onClick)
+    {
+        var tx = new TranslateTransform();
+        var underShadow = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            Margin = new Thickness(1, 2, 1, -2),
+            Background = new SolidColorBrush(isAccent
+                ? Color.FromArgb(60, 14, 165, 233)
+                : Color.FromArgb(65, 0, 0, 0)),
+            Opacity = 0,
+            IsHitTestVisible = false,
+        };
+
+        Brush MakeRestBg()
+        {
+            if (!isAccent) return _itemBgBrush;
+            return _accentSoftBgBrush;
+        }
+
+        Brush MakeHoverBg()
+        {
+            if (!isAccent) return _itemHoverBrush;
+            return new SolidColorBrush(_theme.IsLight
+                ? Color.FromArgb(44, 14, 165, 233)
+                : Color.FromArgb(62, 56, 189, 248));
+        }
+
+        var restBorder = isAccent
+            ? new SolidColorBrush(Color.FromArgb(90, 56, 189, 248))
+            : _paneBorderBrush;
+        var hoverBorder = isAccent
+            ? new SolidColorBrush(Color.FromArgb(165, 56, 189, 248))
+            : _itemHoverBorderBrush;
+
+        var shadow = new ThemeShadow();
+        shadow.Receivers.Add(_headerShadowReceiver);
+
+        var pill = new Border
+        {
+            Height = 30,
+            Padding = new Thickness(11, 0, 11, 0),
+            CornerRadius = new CornerRadius(10),
+            Background = MakeRestBg(),
+            BorderBrush = restBorder,
+            BorderThickness = new Thickness(1),
+            Shadow = shadow,
+            Translation = new Vector3(0, 0, 0),
+            Child = content,
+        };
+
+        var host = new Grid
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            RenderTransform = tx,
+            Children = { underShadow, pill },
+        };
+
+        host.PointerEntered += (_, _) =>
+        {
+            pill.Background = MakeHoverBg();
+            pill.BorderBrush = hoverBorder;
+            pill.Translation = new Vector3(0, 0, 12);
+            underShadow.Opacity = 1;
+            tx.Y = -0.8;
+        };
+        host.PointerExited += (_, _) =>
+        {
+            pill.Background = MakeRestBg();
+            pill.BorderBrush = restBorder;
+            pill.Translation = new Vector3(0, 0, 0);
+            underShadow.Opacity = 0;
+            tx.Y = 0;
+        };
+        host.PointerPressed += (_, e) =>
+        {
+            e.Handled = true;
+            tx.Y = 0.5;
+            pill.Translation = new Vector3(0, 0, 4);
+        };
+        host.PointerReleased += (_, _) =>
+        {
+            tx.Y = -0.8;
+            pill.Translation = new Vector3(0, 0, 12);
+        };
+        host.Tapped += (_, e) =>
+        {
+            e.Handled = true;
+            onClick();
+        };
+
+        return host;
+    }
+
     private Border BuildColumnCard(
         string title,
         string glyph,
+        Color accentColor,
+        SolidColorBrush headerIconBg,
+        GradientStop ambientStop,
+        Grid shadowReceiver,
         StackPanel listPanel,
         string settingsUri,
         string settingsTooltip)
     {
         var iconPill = new Border
         {
-            Width = 22,
-            Height = 22,
+            Width = 24,
+            Height = 24,
             CornerRadius = new CornerRadius(7),
-            Background = _accentSoftBgBrush,
+            Background = headerIconBg,
             VerticalAlignment = VerticalAlignment.Center,
             Child = new FontIcon
             {
                 Glyph = glyph,
-                FontSize = 11.5,
-                Foreground = _accentBrush,
+                FontSize = 12,
+                Foreground = new SolidColorBrush(accentColor),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             },
@@ -834,32 +1012,47 @@ public sealed class MediaDeckSpotlightView : UserControl
             Children =
             {
                 iconPill,
-                new TextBlock { Text = title, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = _textBrush, VerticalAlignment = VerticalAlignment.Center },
+                CreateCenteredText(title, 12.5, FontWeights.SemiBold, _textBrush),
             },
         };
 
-        var settingsBtn = new Button
+        var settingsIcon = new FontIcon
+        {
+            Glyph = "\uE8A7",
+            FontSize = 11.5,
+            Foreground = _mutedBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var settingsBtn = new Border
         {
             Width = 24,
             Height = 24,
-            Padding = new Thickness(0),
             CornerRadius = new CornerRadius(7),
             Background = new SolidColorBrush(Colors.Transparent),
-            BorderThickness = new Thickness(0),
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
-            Content = new FontIcon { Glyph = "\uE8A7", FontSize = 11.5, Foreground = _mutedBrush },
+            Child = settingsIcon,
         };
-        settingsBtn.PointerEntered += (_, _) => settingsBtn.Background = _itemHoverBrush;
-        settingsBtn.PointerExited += (_, _) => settingsBtn.Background = new SolidColorBrush(Colors.Transparent);
-        AttachCursorHint(settingsBtn, () => settingsTooltip);
-        settingsBtn.Click += (_, _) =>
+        settingsBtn.PointerEntered += (_, _) =>
         {
+            settingsBtn.Background = _itemHoverBrush;
+            settingsIcon.Foreground = _textBrush;
+        };
+        settingsBtn.PointerExited += (_, _) =>
+        {
+            settingsBtn.Background = new SolidColorBrush(Colors.Transparent);
+            settingsIcon.Foreground = _mutedBrush;
+        };
+        settingsBtn.Tapped += (_, e) =>
+        {
+            e.Handled = true;
             try { Process.Start(new ProcessStartInfo(settingsUri) { UseShellExecute = true }); }
             catch { }
         };
+        AttachCursorHint(settingsBtn, () => settingsTooltip);
 
-        var header = new Grid { Padding = new Thickness(2, 0, 2, 7) };
+        var header = new Grid { Height = 26, Padding = new Thickness(2, 0, 2, 0), Margin = new Thickness(0, 0, 0, 7) };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetColumn(titleLeft, 0);
@@ -867,7 +1060,12 @@ public sealed class MediaDeckSpotlightView : UserControl
         header.Children.Add(titleLeft);
         header.Children.Add(settingsBtn);
 
-        var divider = new Border { Height = 1, Background = _dividerBrush, Margin = new Thickness(0, 0, 0, 7) };
+        var divGrad = new LinearGradientBrush { StartPoint = new Point(0, 0.5), EndPoint = new Point(1, 0.5) };
+        divGrad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, accentColor.R, accentColor.G, accentColor.B), Offset = 0.0 });
+        divGrad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(68, accentColor.R, accentColor.G, accentColor.B), Offset = 0.22 });
+        divGrad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(26, 148, 163, 184), Offset = 0.78 });
+        divGrad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, 148, 163, 184), Offset = 1.0 });
+        var divider = new Border { Height = 1, Background = divGrad, Margin = new Thickness(0, 0, 0, 6) };
 
         var scroll = new ScrollViewer
         {
@@ -876,30 +1074,165 @@ public sealed class MediaDeckSpotlightView : UserControl
             Content = listPanel,
         };
 
-        var inner = new Grid();
+        var ambientBrush = new RadialGradientBrush
+        {
+            Center = new Point(0.18, -0.06),
+            GradientOrigin = new Point(0.18, -0.06),
+            RadiusX = 0.90,
+            RadiusY = 0.44,
+        };
+        ambientBrush.GradientStops.Add(ambientStop);
+        ambientBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, accentColor.R, accentColor.G, accentColor.B), Offset = 1.0 });
+
+        var ambientGlow = new Border
+        {
+            CornerRadius = new CornerRadius(14),
+            Background = ambientBrush,
+            IsHitTestVisible = false,
+        };
+
+        var inner = new Grid { Padding = new Thickness(11, 10, 9, 8) };
         inner.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         inner.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         inner.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
         Grid.SetRow(header, 0);
         Grid.SetRow(divider, 1);
+        Grid.SetRow(shadowReceiver, 2);
         Grid.SetRow(scroll, 2);
         inner.Children.Add(header);
         inner.Children.Add(divider);
+        inner.Children.Add(shadowReceiver);
         inner.Children.Add(scroll);
 
         return new Border
         {
-            CornerRadius = new CornerRadius(14),
+            CornerRadius = new CornerRadius(15),
             Background = _paneBgBrush,
             BorderBrush = _paneBorderBrush,
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(11, 10, 11, 10),
-            Child = inner,
+            Child = new Grid
+            {
+                Children = { ambientGlow, inner },
+            },
         };
     }
 
-    // ==================== 1. 左列：音频输出设备 ====================
+    /// <summary>
+    /// 通用可选择条目容器：
+    ///   - 等高光学垂直居中（38px）；
+    ///   - 普通条目悬停带真实阴影反馈；
+    ///   - 已选条目悬停保持并加深高亮颜色，绝不退回普通灰色。
+    /// </summary>
+    private Grid CreateSelectableRowCard(
+        UIElement content,
+        bool isSelected,
+        Color accentLight,
+        Color accentDark,
+        Grid shadowReceiver,
+        Action onClick)
+    {
+        bool light = _theme.IsLight;
+        var liftTx = new TranslateTransform();
+
+        Brush restBg;
+        Brush hoverBg;
+        Brush restBorder;
+        Brush hoverBorder;
+
+        if (isSelected)
+        {
+            var selRest = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0.4) };
+            selRest.GradientStops.Add(new GradientStop { Color = Color.FromArgb((byte)(light ? 40 : 54), accentLight.R, accentLight.G, accentLight.B), Offset = 0.0 });
+            selRest.GradientStops.Add(new GradientStop { Color = Color.FromArgb((byte)(light ? 18 : 26), accentDark.R, accentDark.G, accentDark.B), Offset = 1.0 });
+            restBg = selRest;
+
+            var selHover = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0.4) };
+            selHover.GradientStops.Add(new GradientStop { Color = Color.FromArgb((byte)(light ? 62 : 80), accentLight.R, accentLight.G, accentLight.B), Offset = 0.0 });
+            selHover.GradientStops.Add(new GradientStop { Color = Color.FromArgb((byte)(light ? 30 : 42), accentDark.R, accentDark.G, accentDark.B), Offset = 1.0 });
+            hoverBg = selHover;
+
+            restBorder = new SolidColorBrush(Color.FromArgb((byte)(light ? 110 : 130), accentLight.R, accentLight.G, accentLight.B));
+            hoverBorder = new SolidColorBrush(Color.FromArgb((byte)(light ? 175 : 205), accentLight.R, accentLight.G, accentLight.B));
+        }
+        else
+        {
+            restBg = _itemBgBrush;
+            hoverBg = _itemHoverBrush;
+            restBorder = _itemBorderBrush;
+            hoverBorder = _itemHoverBorderBrush;
+        }
+
+        var underShadow = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            Margin = new Thickness(1.5, 2.5, 1.5, -2.5),
+            Background = new SolidColorBrush(isSelected
+                ? Color.FromArgb((byte)(light ? 50 : 88), accentDark.R, accentDark.G, accentDark.B)
+                : Color.FromArgb((byte)(light ? 34 : 95), 0, 0, 0)),
+            Opacity = isSelected ? 0.35 : 0,
+            IsHitTestVisible = false,
+        };
+
+        var shadow = new ThemeShadow();
+        shadow.Receivers.Add(shadowReceiver);
+
+        var cardBorder = new Border
+        {
+            Height = 38,
+            Padding = new Thickness(8, 0, 10, 0),
+            CornerRadius = new CornerRadius(10),
+            Background = restBg,
+            BorderBrush = restBorder,
+            BorderThickness = new Thickness(1),
+            Shadow = shadow,
+            Translation = new Vector3(0, 0, isSelected ? 6 : 0),
+            Child = content,
+        };
+
+        var wrapper = new Grid
+        {
+            RenderTransform = liftTx,
+            Children = { underShadow, cardBorder },
+        };
+
+        wrapper.PointerEntered += (_, _) =>
+        {
+            cardBorder.Background = hoverBg;
+            cardBorder.BorderBrush = hoverBorder;
+            cardBorder.Translation = new Vector3(0, 0, isSelected ? 18 : 15);
+            underShadow.Opacity = 1;
+            liftTx.Y = -0.8;
+        };
+        wrapper.PointerExited += (_, _) =>
+        {
+            cardBorder.Background = restBg;
+            cardBorder.BorderBrush = restBorder;
+            cardBorder.Translation = new Vector3(0, 0, isSelected ? 6 : 0);
+            underShadow.Opacity = isSelected ? 0.35 : 0;
+            liftTx.Y = 0;
+        };
+        wrapper.PointerPressed += (_, e) =>
+        {
+            e.Handled = true;
+            liftTx.Y = 0.4;
+            cardBorder.Translation = new Vector3(0, 0, 3);
+        };
+        wrapper.PointerReleased += (_, _) =>
+        {
+            liftTx.Y = -0.8;
+            cardBorder.Translation = new Vector3(0, 0, isSelected ? 18 : 15);
+        };
+        wrapper.Tapped += (_, e) =>
+        {
+            e.Handled = true;
+            onClick();
+        };
+
+        return wrapper;
+    }
+
+    // ==================== 1. 左列：音频输出设备（统一文本同色线性图标，无蓝牙角标） ====================
 
     private void RenderDevicesSection(IReadOnlyList<AudioDeviceInfo> devices)
     {
@@ -917,70 +1250,60 @@ public sealed class MediaDeckSpotlightView : UserControl
                 Width = 3,
                 Height = 16,
                 CornerRadius = new CornerRadius(1.5),
-                Background = _accentBrush,
+                Background = new SolidColorBrush(SkyLight),
                 Opacity = dev.IsDefault ? 1 : 0,
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            var iconGrid = new Grid { Width = 22, Height = 20 };
-            iconGrid.Children.Add(new FontIcon
+            // 统一使用普通线性图标，着色与文本颜色完全一致（移除聚光卡内的蓝牙角标）
+            var iconHost = new Grid
             {
-                Glyph = dev.Glyph,
-                FontSize = 14,
-                Foreground = dev.IsDefault ? _accentBrush : _textBrush,
-                HorizontalAlignment = HorizontalAlignment.Center,
+                Width = 20,
+                Height = 20,
                 VerticalAlignment = VerticalAlignment.Center,
-            });
-            if (dev.IsBluetooth)
-            {
-                iconGrid.Children.Add(new Border
+                Children =
                 {
-                    Width = 10,
-                    Height = 10,
-                    CornerRadius = new CornerRadius(5),
-                    Background = _btBlueBrush,
-                    HorizontalAlignment = HorizontalAlignment.Right,
-                    VerticalAlignment = VerticalAlignment.Top,
-                    Child = new FontIcon
+                    new FontIcon
                     {
-                        Glyph = "\uE702",
-                        FontSize = 6.5,
-                        Foreground = _whiteBrush,
+                        Glyph = dev.Glyph,
+                        FontSize = 14,
+                        Foreground = _textBrush,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center,
                     },
-                });
-            }
-
-            var nameText = new TextBlock
-            {
-                Text = dev.Name,
-                FontSize = 12,
-                FontWeight = dev.IsDefault ? FontWeights.SemiBold : FontWeights.Normal,
-                Foreground = _textBrush,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center,
+                },
             };
 
-            var row = new Grid { ColumnSpacing = 7 };
+            var nameText = CreateCenteredText(
+                dev.Name,
+                12,
+                dev.IsDefault ? FontWeights.SemiBold : FontWeights.Normal,
+                _textBrush);
+
+            var row = new Grid { ColumnSpacing = 7, VerticalAlignment = VerticalAlignment.Stretch };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             Grid.SetColumn(accentBar, 0);
-            Grid.SetColumn(iconGrid, 1);
+            Grid.SetColumn(iconHost, 1);
             Grid.SetColumn(nameText, 2);
             row.Children.Add(accentBar);
-            row.Children.Add(iconGrid);
+            row.Children.Add(iconHost);
             row.Children.Add(nameText);
 
-            var btn = CreateCompactRowButton(row, dev.IsDefault, new Thickness(6, 6, 8, 6));
             var id = dev.Id;
-            btn.Click += (_, _) => _audioService.SwitchOutputDeviceAsync(id);
-            _devicesPanel.Children.Add(btn);
+            var itemCard = CreateSelectableRowCard(
+                row,
+                dev.IsDefault,
+                SkyLight,
+                SkyDark,
+                _devicesShadowReceiver,
+                () => _audioService.SwitchOutputDeviceAsync(id));
+            _devicesPanel.Children.Add(itemCard);
         }
     }
 
-    // ==================== 2. 中列：音量合成器 ====================
+    // ==================== 2. 中列：音量合成器（保留真实程序图标 + 纤细滑轨 + 光学居中） ====================
 
     private void RenderMixerSection(IReadOnlyList<MixerSessionInfo> sessions)
     {
@@ -993,17 +1316,20 @@ public sealed class MediaDeckSpotlightView : UserControl
             return;
         }
 
+        bool light = _theme.IsLight;
+
         foreach (var s in sessions)
         {
             int pid = s.ProcessId;
             bool muted = s.IsMuted;
             bool generating = s.IsGeneratingSound;
+            double currentPct = Math.Clamp(Math.Round(s.Volume * 100), 0, 100);
 
             var appImg = new Image { Width = 20, Height = 20, Stretch = Stretch.UniformToFill };
             var fallbackIcon = new FontIcon
             {
                 Glyph = "\uE767",
-                FontSize = 13,
+                FontSize = 13.5,
                 Foreground = _textBrush,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -1031,54 +1357,97 @@ public sealed class MediaDeckSpotlightView : UserControl
                 },
             };
 
-            badgeCtrl.BadgeHost.Margin = new Thickness(0, -2, -1, 0);
-
             var muteHost = new Grid
             {
-                Width = 32,
+                Width = 30,
                 Height = 28,
+                VerticalAlignment = VerticalAlignment.Center,
                 Background = new SolidColorBrush(Colors.Transparent),
                 Children = { iconHoverBox, badgeCtrl.BadgeHost },
             };
             muteHost.PointerEntered += (_, _) => iconHoverBox.Background = _itemHoverBrush;
             muteHost.PointerExited += (_, _) => iconHoverBox.Background = new SolidColorBrush(Colors.Transparent);
-            AttachCursorHint(muteHost, () => "静音该应用");
+            AttachCursorHint(muteHost, () => muted ? "取消静音该应用" : "静音该应用");
 
-            var nameText = new TextBlock
+            var nameText = CreateCenteredText(s.DisplayName, 12, FontWeights.Normal, _textBrush);
+            nameText.Width = 80;
+
+            var pctText = CreateCenteredText(
+                muted ? "静音" : $"{(int)currentPct}%",
+                11,
+                muted ? FontWeights.SemiBold : FontWeights.Normal,
+                muted ? _coralMutedTextBrush : _mutedBrush);
+            pctText.HorizontalAlignment = HorizontalAlignment.Right;
+
+            var pctHost = new Grid
             {
-                Text = s.DisplayName,
-                FontSize = 12,
-                Foreground = _textBrush,
+                Width = 35,
                 VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Width = 84,
+                Children = { pctText },
             };
 
-            var pctText = new TextBlock
+            var activeGrad = new LinearGradientBrush { StartPoint = new Point(0, 0.5), EndPoint = new Point(1, 0.5) };
+            activeGrad.GradientStops.Add(new GradientStop { Color = TealLight, Offset = 0.0 });
+            activeGrad.GradientStops.Add(new GradientStop { Color = SkyLight, Offset = 1.0 });
+            var mutedTrackFill = new SolidColorBrush(light ? Color.FromArgb(75, 100, 116, 139) : Color.FromArgb(95, 148, 163, 184));
+
+            var trackBg = new Border
             {
-                Text = muted ? "静音" : $"{(int)Math.Round(s.Volume * 100)}%",
-                FontSize = 11,
-                Foreground = _mutedBrush,
+                Height = 4.5,
+                CornerRadius = new CornerRadius(2.25),
+                Background = _trackBgBrush,
                 VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Width = 34,
+            };
+            var fillBar = new Border
+            {
+                Height = 4.5,
+                Width = 0,
+                CornerRadius = new CornerRadius(2.25),
+                Background = muted ? mutedTrackFill : activeGrad,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var thumb = new Border
+            {
+                Width = 11,
+                Height = 11,
+                CornerRadius = new CornerRadius(5.5),
+                Background = _whiteBrush,
+                BorderBrush = new SolidColorBrush(muted
+                    ? Color.FromArgb(140, 148, 163, 184)
+                    : Color.FromArgb(220, 20, 184, 166)),
+                BorderThickness = new Thickness(1.8),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
             };
 
-            var slider = new Slider
+            var sliderHit = new Grid
             {
-                Minimum = 0,
-                Maximum = 100,
-                Value = Math.Round(s.Volume * 100),
+                Height = 22,
+                Background = new SolidColorBrush(Colors.Transparent),
                 VerticalAlignment = VerticalAlignment.Center,
-                IsThumbToolTipEnabled = false,
-                Margin = new Thickness(0, -4, 0, -4),
+                Children = { trackBg, fillBar, thumb },
             };
 
-            slider.PointerCaptureLost += (_, _) => _isDraggingSlider = false;
-            slider.ValueChanged += (_, e) =>
+            void SyncSliderVisual()
             {
-                _isDraggingSlider = true;
-                float vol = (float)(e.NewValue / 100.0);
+                double w = sliderHit.ActualWidth;
+                if (w <= 0) return;
+                double ratio = Math.Clamp(currentPct / 100.0, 0, 1);
+                double fillW = w * ratio;
+                fillBar.Width = fillW;
+                double tw = thumb.Width;
+                double leftPos = Math.Clamp(fillW - tw * 0.5, 0, Math.Max(0, w - tw));
+                thumb.Margin = new Thickness(leftPos, 0, 0, 0);
+            }
+
+            void ApplyPointerVolume(PointerRoutedEventArgs e)
+            {
+                double w = sliderHit.ActualWidth;
+                if (w <= 0) return;
+                double ratio = Math.Clamp(e.GetCurrentPoint(sliderHit).Position.X / w, 0, 1);
+                currentPct = Math.Round(ratio * 100.0);
+                float vol = (float)(currentPct / 100.0);
                 _audioService.SetSessionVolume(pid, vol);
                 if (muted && vol > 0)
                 {
@@ -1086,10 +1455,65 @@ public sealed class MediaDeckSpotlightView : UserControl
                     badgeCtrl.IsMuted = false;
                     _audioService.SetSessionMute(pid, false);
                     ApplyBadgeStaticState(badgeCtrl);
+                    fillBar.Background = activeGrad;
+                    thumb.BorderBrush = new SolidColorBrush(Color.FromArgb(220, 20, 184, 166));
                 }
-                pctText.Text = $"{(int)Math.Round(e.NewValue)}%";
-                _isDraggingSlider = false;
+                pctText.Text = muted ? "静音" : $"{(int)currentPct}%";
+                pctText.Foreground = muted ? _coralMutedTextBrush : _mutedBrush;
+                pctText.FontWeight = muted ? FontWeights.SemiBold : FontWeights.Normal;
+                SyncSliderVisual();
+            }
+
+            bool localDragging = false;
+            sliderHit.SizeChanged += (_, _) => SyncSliderVisual();
+            sliderHit.PointerEntered += (_, _) =>
+            {
+                thumb.Width = 13;
+                thumb.Height = 13;
+                thumb.CornerRadius = new CornerRadius(6.5);
+                SyncSliderVisual();
             };
+            sliderHit.PointerExited += (_, _) =>
+            {
+                if (localDragging) return;
+                thumb.Width = 11;
+                thumb.Height = 11;
+                thumb.CornerRadius = new CornerRadius(5.5);
+                SyncSliderVisual();
+            };
+            sliderHit.PointerPressed += (_, e) =>
+            {
+                if (!e.GetCurrentPoint(sliderHit).Properties.IsLeftButtonPressed) return;
+                e.Handled = true;
+                localDragging = true;
+                _isDraggingSlider = true;
+                sliderHit.CapturePointer(e.Pointer);
+                ApplyPointerVolume(e);
+            };
+            sliderHit.PointerMoved += (_, e) =>
+            {
+                if (!localDragging) return;
+                e.Handled = true;
+                ApplyPointerVolume(e);
+            };
+            sliderHit.PointerReleased += (_, e) =>
+            {
+                if (!localDragging) return;
+                e.Handled = true;
+                localDragging = false;
+                _isDraggingSlider = false;
+                sliderHit.ReleasePointerCapture(e.Pointer);
+            };
+            sliderHit.PointerCaptureLost += (_, _) =>
+            {
+                localDragging = false;
+                _isDraggingSlider = false;
+                thumb.Width = 11;
+                thumb.Height = 11;
+                thumb.CornerRadius = new CornerRadius(5.5);
+                SyncSliderVisual();
+            };
+            sliderHit.Tapped += (_, e) => e.Handled = true;
 
             muteHost.Tapped += (_, e) =>
             {
@@ -1098,10 +1522,16 @@ public sealed class MediaDeckSpotlightView : UserControl
                 badgeCtrl.IsMuted = muted;
                 _audioService.SetSessionMute(pid, muted);
                 ApplyBadgeStaticState(badgeCtrl);
-                pctText.Text = muted ? "静音" : $"{(int)Math.Round(slider.Value)}%";
+                fillBar.Background = muted ? mutedTrackFill : activeGrad;
+                thumb.BorderBrush = new SolidColorBrush(muted
+                    ? Color.FromArgb(140, 148, 163, 184)
+                    : Color.FromArgb(220, 20, 184, 166));
+                pctText.Text = muted ? "静音" : $"{(int)currentPct}%";
+                pctText.Foreground = muted ? _coralMutedTextBrush : _mutedBrush;
+                pctText.FontWeight = muted ? FontWeights.SemiBold : FontWeights.Normal;
             };
 
-            var row = new Grid { ColumnSpacing = 6 };
+            var row = new Grid { ColumnSpacing = 6, VerticalAlignment = VerticalAlignment.Stretch };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1109,20 +1539,60 @@ public sealed class MediaDeckSpotlightView : UserControl
 
             Grid.SetColumn(muteHost, 0);
             Grid.SetColumn(nameText, 1);
-            Grid.SetColumn(slider, 2);
-            Grid.SetColumn(pctText, 3);
+            Grid.SetColumn(sliderHit, 2);
+            Grid.SetColumn(pctHost, 3);
             row.Children.Add(muteHost);
             row.Children.Add(nameText);
-            row.Children.Add(slider);
-            row.Children.Add(pctText);
+            row.Children.Add(sliderHit);
+            row.Children.Add(pctHost);
 
-            _mixerPanel.Children.Add(new Border
+            var rowLift = new TranslateTransform();
+            var underShadow = new Border
             {
-                CornerRadius = new CornerRadius(9),
+                CornerRadius = new CornerRadius(10),
+                Margin = new Thickness(1.5, 2.5, 1.5, -2.5),
+                Background = new SolidColorBrush(Color.FromArgb((byte)(light ? 30 : 88), 0, 0, 0)),
+                Opacity = 0,
+                IsHitTestVisible = false,
+            };
+            var rowShadow = new ThemeShadow();
+            rowShadow.Receivers.Add(_mixerShadowReceiver);
+
+            var mixerCard = new Border
+            {
+                Height = 38,
+                CornerRadius = new CornerRadius(10),
                 Background = _itemBgBrush,
-                Padding = new Thickness(6, 3, 8, 3),
+                BorderBrush = _itemBorderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 0, 9, 0),
+                Shadow = rowShadow,
+                Translation = new Vector3(0, 0, 0),
                 Child = row,
-            });
+            };
+            var mixerWrapper = new Grid
+            {
+                RenderTransform = rowLift,
+                Children = { underShadow, mixerCard },
+            };
+            mixerWrapper.PointerEntered += (_, _) =>
+            {
+                mixerCard.Background = _itemHoverBrush;
+                mixerCard.BorderBrush = _itemHoverBorderBrush;
+                mixerCard.Translation = new Vector3(0, 0, 14);
+                underShadow.Opacity = 1;
+                rowLift.Y = -0.8;
+            };
+            mixerWrapper.PointerExited += (_, _) =>
+            {
+                mixerCard.Background = _itemBgBrush;
+                mixerCard.BorderBrush = _itemBorderBrush;
+                mixerCard.Translation = new Vector3(0, 0, 0);
+                underShadow.Opacity = 0;
+                rowLift.Y = 0;
+            };
+
+            _mixerPanel.Children.Add(mixerWrapper);
         }
 
         OnWaveTick();
@@ -1158,7 +1628,7 @@ public sealed class MediaDeckSpotlightView : UserControl
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, -1, -1, 0),
-            Child = new Viewbox { Width = 12, Height = 12, Stretch = Stretch.Uniform, Child = canvas },
+            Child = new Viewbox { Width = 11.5, Height = 11.5, Stretch = Stretch.Uniform, Child = canvas },
         };
 
         var ctrl = new QuietifyBadgeController
@@ -1187,9 +1657,10 @@ public sealed class MediaDeckSpotlightView : UserControl
         else if (ctrl.IsGeneratingSound)
         {
             ctrl.BadgeHost.Opacity = 1;
+            var tealBrush = new SolidColorBrush(TealLight);
             for (int i = 0; i < 5; i++)
             {
-                ctrl.Bars[i].Fill = _accentBrush;
+                ctrl.Bars[i].Fill = tealBrush;
             }
         }
         else
@@ -1253,7 +1724,7 @@ public sealed class MediaDeckSpotlightView : UserControl
         }
     }
 
-    // ==================== 3. 右列：Windows 空间音效 ====================
+    // ==================== 3. 右列：Windows 空间音效（品牌 Logo：Win11 窗户 / Dolby / DTS） ====================
 
     private void RenderSpatialSection(IReadOnlyList<SpatialSoundOption> options)
     {
@@ -1271,34 +1742,267 @@ public sealed class MediaDeckSpotlightView : UserControl
                 Width = 3,
                 Height = 16,
                 CornerRadius = new CornerRadius(1.5),
-                Background = _accentBrush,
+                Background = new SolidColorBrush(VioletLight),
                 Opacity = opt.IsActive ? 1 : 0,
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            var label = new TextBlock
-            {
-                Text = opt.DisplayName,
-                FontSize = 12,
-                FontWeight = opt.IsActive ? FontWeights.SemiBold : FontWeights.Normal,
-                Foreground = _textBrush,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
+            var brandIcon = BuildSpatialBrandIcon(opt);
 
-            var row = new Grid { ColumnSpacing = 8 };
+            var label = CreateCenteredText(
+                opt.DisplayName,
+                12,
+                opt.IsActive ? FontWeights.SemiBold : FontWeights.Normal,
+                _textBrush);
+
+            var row = new Grid { ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Stretch };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             Grid.SetColumn(accentBar, 0);
-            Grid.SetColumn(label, 1);
+            Grid.SetColumn(brandIcon, 1);
+            Grid.SetColumn(label, 2);
             row.Children.Add(accentBar);
+            row.Children.Add(brandIcon);
             row.Children.Add(label);
 
-            var btn = CreateCompactRowButton(row, opt.IsActive, new Thickness(6, 6, 8, 6));
             var subtype = opt.Subtype;
-            btn.Click += (_, _) => _audioService.SetSpatialSoundAsync(subtype);
-            _spatialPanel.Children.Add(btn);
+            var itemCard = CreateSelectableRowCard(
+                row,
+                opt.IsActive,
+                VioletLight,
+                VioletDark,
+                _spatialShadowReceiver,
+                () => _audioService.SetSpatialSoundAsync(subtype));
+            _spatialPanel.Children.Add(itemCard);
         }
+    }
+
+    private FrameworkElement BuildSpatialBrandIcon(SpatialSoundOption opt)
+    {
+        string name = opt.DisplayName ?? "";
+
+        // 1) 「关」：简约线性禁用圆环斜线图标（与文本同色）
+        if (string.IsNullOrEmpty(opt.Subtype))
+        {
+            return new Grid
+            {
+                Width = 18,
+                Height = 18,
+                VerticalAlignment = VerticalAlignment.Center,
+                Opacity = 0.82,
+                Children =
+                {
+                    new Ellipse
+                    {
+                        Width = 14,
+                        Height = 14,
+                        Stroke = _textBrush,
+                        StrokeThickness = 1.35,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    },
+                    new Line
+                    {
+                        X1 = 4.2,
+                        Y1 = 13.8,
+                        X2 = 13.8,
+                        Y2 = 4.2,
+                        Stroke = _textBrush,
+                        StrokeThickness = 1.35,
+                    },
+                },
+            };
+        }
+
+        // 2) Dolby Atmos（Dolby Access 真实程序图标 + 1:1 渐变双 D 矢量兜底）
+        if (name.Contains("Dolby", StringComparison.OrdinalIgnoreCase))
+        {
+            return BuildStoreBrandTileWithFallback(
+                cacheKey: "dolby",
+                aumid: DolbyAccessAumid,
+                fallbackArt: BuildDolbyTileFallback());
+        }
+
+        // 3) DTS Headphone:X（DTS Sound Unbound 真实程序图标 + 1:1 橙底 dts 矢量兜底）
+        if (name.Contains("DTS", StringComparison.OrdinalIgnoreCase))
+        {
+            return BuildStoreBrandTileWithFallback(
+                cacheKey: "dts",
+                aumid: DtsSoundUnboundAumid,
+                fallbackArt: BuildDtsTileFallback());
+        }
+
+        // 4) Windows Sonic（Windows 11 官方四格窗户徽标）
+        return BuildWindows11WindowLogo();
+    }
+
+    /// <summary>Windows 11 四格窗户品牌图标。</summary>
+    private static Grid BuildWindows11WindowLogo()
+    {
+        var paneTopBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+        paneTopBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 56, 198, 255), Offset = 0.0 });
+        paneTopBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0, 120, 212), Offset = 1.0 });
+
+        var paneBotBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+        paneBotBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 24, 158, 242), Offset = 0.0 });
+        paneBotBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0, 103, 192), Offset = 1.0 });
+
+        var winGrid = new Grid
+        {
+            Width = 15.5,
+            Height = 15.5,
+            RowSpacing = 1.5,
+            ColumnSpacing = 1.5,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        winGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        winGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        winGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        winGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var tl = new Border { Background = paneTopBrush, CornerRadius = new CornerRadius(2, 0.4, 0.4, 0.4) };
+        var tr = new Border { Background = paneTopBrush, CornerRadius = new CornerRadius(0.4, 2, 0.4, 0.4) };
+        var bl = new Border { Background = paneBotBrush, CornerRadius = new CornerRadius(0.4, 0.4, 0.4, 2) };
+        var br = new Border { Background = paneBotBrush, CornerRadius = new CornerRadius(0.4, 0.4, 2, 0.4) };
+
+        Grid.SetRow(tl, 0); Grid.SetColumn(tl, 0);
+        Grid.SetRow(tr, 0); Grid.SetColumn(tr, 1);
+        Grid.SetRow(bl, 1); Grid.SetColumn(bl, 0);
+        Grid.SetRow(br, 1); Grid.SetColumn(br, 1);
+        winGrid.Children.Add(tl);
+        winGrid.Children.Add(tr);
+        winGrid.Children.Add(bl);
+        winGrid.Children.Add(br);
+
+        return new Grid
+        {
+            Width = 18,
+            Height = 18,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { winGrid },
+        };
+    }
+
+    /// <summary>Dolby Access 品牌瓷贴兜底（青→蓝→紫对角渐变方块 + 白色双 D 标志）。</summary>
+    private static Border BuildDolbyTileFallback()
+    {
+        var grad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+        grad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0, 184, 169), Offset = 0.0 });
+        grad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 14, 108, 209), Offset = 0.50 });
+        grad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 104, 33, 168), Offset = 1.0 });
+
+        var white = new SolidColorBrush(Colors.White);
+        var dLeft = new Border { Width = 4.6, Height = 8.4, Background = white, CornerRadius = new CornerRadius(0.6, 4.2, 4.2, 0.6) };
+        var dRight = new Border { Width = 4.6, Height = 8.4, Background = white, CornerRadius = new CornerRadius(4.2, 0.6, 0.6, 4.2) };
+
+        return new Border
+        {
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(3),
+            Background = grad,
+            Child = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 1.4,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children = { dLeft, dRight },
+            },
+        };
+    }
+
+    /// <summary>DTS Sound Unbound 品牌瓷贴兜底（官方珊瑚橙方块 + 粗体白色 dts 标志）。</summary>
+    private static Border BuildDtsTileFallback()
+    {
+        return new Border
+        {
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(3),
+            Background = new SolidColorBrush(Color.FromArgb(255, 239, 96, 53)),
+            Child = new TextBlock
+            {
+                Text = "dts",
+                FontSize = 8.5,
+                FontWeight = FontWeights.Black,
+                Foreground = new SolidColorBrush(Colors.White),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, -1, 0, 0),
+            },
+        };
+    }
+
+    /// <summary>优先从系统 Shell AppsFolder 加载已安装的真实品牌程序图标（Dolby Access / DTS Sound Unbound），未安装时无缝展示 1:1 矢量瓷贴。</summary>
+    private Grid BuildStoreBrandTileWithFallback(string cacheKey, string aumid, UIElement fallbackArt)
+    {
+        var img = new Image
+        {
+            Width = 18,
+            Height = 18,
+            Stretch = Stretch.UniformToFill,
+        };
+        var imgClip = new Border
+        {
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(3),
+            Child = img,
+        };
+
+        var host = new Grid
+        {
+            Width = 18,
+            Height = 18,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { fallbackArt, imgClip },
+        };
+
+        if (_brandIconBitmaps.TryGetValue(cacheKey, out var cachedBmp))
+        {
+            img.Source = cachedBmp;
+            fallbackArt.Opacity = 0;
+            return host;
+        }
+
+        if (_brandIconProbed.Add(cacheKey))
+        {
+            _ = LoadStoreBrandIconAsync(cacheKey, aumid);
+        }
+
+        return host;
+    }
+
+    private async Task LoadStoreBrandIconAsync(string cacheKey, string aumid)
+    {
+        try
+        {
+            var resolved = await PolicyConfigInterop.ResolveFromAppsFolderAsync(aumid).ConfigureAwait(false);
+            if (resolved?.IconPngBytes is not { Length: > 0 } pngBytes) return;
+
+            DispatcherQueue?.TryEnqueue(async () =>
+            {
+                try
+                {
+                    using var stream = new InMemoryRandomAccessStream();
+                    await stream.WriteAsync(pngBytes.AsBuffer());
+                    stream.Seek(0);
+                    var bmp = new BitmapImage { DecodePixelWidth = 48 };
+                    await bmp.SetSourceAsync(stream);
+                    _brandIconBitmaps[cacheKey] = bmp;
+                    _renderedSpatialVer = -1;
+                    if (_isLoaded)
+                    {
+                        RenderSpatialSection(_audioService.CachedSpatialOptions);
+                    }
+                }
+                catch { }
+            });
+        }
+        catch { }
     }
 
     // ==================== 延迟 1000ms 固定锚点悬停提示（离开按钮隐藏） ====================
@@ -1376,34 +2080,24 @@ public sealed class MediaDeckSpotlightView : UserControl
         _hintVisible = false;
     }
 
-    private Button CreateCompactRowButton(UIElement content, bool isSelected, Thickness padding)
-    {
-        var btn = new Button
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = padding,
-            CornerRadius = new CornerRadius(9),
-            Background = isSelected ? _itemSelectedBgBrush : _itemBgBrush,
-            BorderThickness = new Thickness(0),
-            Content = content,
-        };
-        btn.PointerEntered += (_, _) => btn.Background = _itemHoverBrush;
-        btn.PointerExited += (_, _) => btn.Background = isSelected ? _itemSelectedBgBrush : _itemBgBrush;
-        return btn;
-    }
-
     private TextBlock EmptyHint(string text) => new()
     {
         Text = text,
         FontSize = 11.5,
         Foreground = _faintBrush,
-        Margin = new Thickness(4, 4, 4, 4),
+        Margin = new Thickness(6, 8, 6, 8),
     };
 
     private void OnThemeChanged()
     {
         ApplyThemeColors();
+        _renderedDevicesVer = -1;
+        _renderedMixerVer = -1;
+        _renderedSpatialVer = -1;
+        if (_isLoaded)
+        {
+            RenderChangedSectionsFromCache();
+        }
         foreach (var card in _mediaCards.Values)
         {
             card.ApplyThemeColors();
@@ -1416,14 +2110,25 @@ public sealed class MediaDeckSpotlightView : UserControl
         _textBrush.Color = Neutral(255);
         _mutedBrush.Color = Neutral(175);
         _faintBrush.Color = Neutral(125);
-        _paneBgBrush.Color = light ? Color.FromArgb(14, 0, 0, 0) : Color.FromArgb(18, 255, 255, 255);
-        _paneBorderBrush.Color = light ? Color.FromArgb(24, 0, 0, 0) : Color.FromArgb(30, 255, 255, 255);
-        _itemBgBrush.Color = light ? Color.FromArgb(15, 0, 0, 0) : Color.FromArgb(20, 255, 255, 255);
-        _itemSelectedBgBrush.Color = light ? Color.FromArgb(30, 14, 165, 233) : Color.FromArgb(40, 56, 189, 248);
-        _itemHoverBrush.Color = light ? Color.FromArgb(26, 0, 0, 0) : Color.FromArgb(36, 255, 255, 255);
-        _dividerBrush.Color = Neutral(24);
+        _paneBgBrush.Color = light ? Color.FromArgb(16, 0, 0, 0) : Color.FromArgb(20, 255, 255, 255);
+        _paneBorderBrush.Color = light ? Color.FromArgb(26, 0, 0, 0) : Color.FromArgb(34, 255, 255, 255);
+        _itemBgBrush.Color = light ? Color.FromArgb(14, 0, 0, 0) : Color.FromArgb(20, 255, 255, 255);
+        _itemBorderBrush.Color = light ? Color.FromArgb(18, 0, 0, 0) : Color.FromArgb(24, 255, 255, 255);
+        _itemHoverBrush.Color = light ? Color.FromArgb(28, 0, 0, 0) : Color.FromArgb(40, 255, 255, 255);
+        _itemHoverBorderBrush.Color = light ? Color.FromArgb(52, 0, 0, 0) : Color.FromArgb(78, 255, 255, 255);
+        _trackBgBrush.Color = light ? Color.FromArgb(36, 0, 0, 0) : Color.FromArgb(52, 255, 255, 255);
         _hintBgBrush.Color = light ? Color.FromArgb(244, 255, 255, 255) : Color.FromArgb(240, 24, 28, 36);
         _accentSoftBgBrush.Color = light ? Color.FromArgb(26, 14, 165, 233) : Color.FromArgb(36, 56, 189, 248);
+
+        byte ambA = light ? (byte)22 : (byte)32;
+        _devicesAmbientStop.Color = Color.FromArgb(ambA, SkyLight.R, SkyLight.G, SkyLight.B);
+        _mixerAmbientStop.Color = Color.FromArgb(ambA, TealLight.R, TealLight.G, TealLight.B);
+        _spatialAmbientStop.Color = Color.FromArgb(ambA, VioletLight.R, VioletLight.G, VioletLight.B);
+
+        byte iconBgA = light ? (byte)24 : (byte)34;
+        _devicesHeaderIconBg.Color = Color.FromArgb(iconBgA, SkyLight.R, SkyLight.G, SkyLight.B);
+        _mixerHeaderIconBg.Color = Color.FromArgb(iconBgA, TealLight.R, TealLight.G, TealLight.B);
+        _spatialHeaderIconBg.Color = Color.FromArgb(iconBgA, VioletLight.R, VioletLight.G, VioletLight.B);
     }
 
     private Color Neutral(byte alpha) => _theme.IsLight

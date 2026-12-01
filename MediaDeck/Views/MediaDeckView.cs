@@ -237,7 +237,12 @@ public sealed class MediaDeckView : UserControl, IMorphView
     private readonly TextBlock _alarmInlineText;
     private readonly Border _alarmPopup;
     private readonly StackPanel _alarmPopupList;
+    private readonly CompositeTransform _alarmPopupTx = new();
     private bool _alarmPopupOpen;
+    private double _alarmPopupProgress;
+    private double _alarmAnimFrom;
+    private double _alarmAnimTarget;
+    private DateTimeOffset _alarmAnimStartUtc;
     private string? _currentInstanceId;
     private bool _currentHasTimer;
     private TimeSpan _currentTimerRemaining;
@@ -267,10 +272,16 @@ public sealed class MediaDeckView : UserControl, IMorphView
     private readonly TextBlock _elapsedText;
     private readonly TextBlock _durationText;
 
-    // 卡片内音频输出设备下拉菜单
+    // 卡片内音频输出设备下拉菜单 + 弹出层动效定时器
     private readonly Border _deviceDropdown;
     private readonly StackPanel _deviceDropdownList;
+    private readonly CompositeTransform _deviceDropdownTx = new();
+    private readonly DispatcherQueueTimer? _popupAnimTimer;
     private bool _dropdownOpen;
+    private double _devicePopupProgress;
+    private double _deviceAnimFrom;
+    private double _deviceAnimTarget;
+    private DateTimeOffset _deviceAnimStartUtc;
 
     // 延迟 1000ms 显示的固定锚点悬停提示文本（离开按钮隐藏）
     private readonly Canvas _hintCanvas;
@@ -1067,7 +1078,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
         _volumeTrackHitArea = new Grid
         {
             Width = 26,
-            Height = 76,
+            Height = 60,
             Background = new SolidColorBrush(Colors.Transparent),
             HorizontalAlignment = HorizontalAlignment.Center,
             Children = { volTrackBg, _volumeFillBar, _volumeThumb },
@@ -1080,8 +1091,8 @@ public sealed class MediaDeckView : UserControl, IMorphView
 
         var volPopupInner = new StackPanel
         {
-            Spacing = 6,
-            Padding = new Thickness(0, 8, 0, 8),
+            Spacing = 4,
+            Padding = new Thickness(0, 7, 0, 7),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom,
             Children = { _volumePctText, _volumeTrackHitArea },
@@ -1099,7 +1110,9 @@ public sealed class MediaDeckView : UserControl, IMorphView
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, -1, 56),
+            Margin = new Thickness(0, 0, -1, 59),
+            Shadow = new ThemeShadow(),
+            Translation = new System.Numerics.Vector3(0, 0, 24),
             Child = volPopupInner,
         };
         _volumePopupHost.PointerEntered += (_, _) => _isHoveringVolPopup = true;
@@ -1111,56 +1124,64 @@ public sealed class MediaDeckView : UserControl, IMorphView
         _volumePopupHost.PointerWheelChanged += OnVolumePointerWheelChanged;
         _volumePopupHost.Tapped += (_, e) => e.Handled = true;
 
-        // 2.9 卡片内音频输出设备下拉菜单
+        // 2.9 卡片内音频输出设备下拉菜单（从右上角按钮自上而下展开，收回时反向向上收回，统一 5px 按钮间距）
         _deviceDropdownList = new StackPanel { Spacing = 3, Padding = new Thickness(5) };
         var dropdownScroll = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            MaxHeight = 142,
+            MaxHeight = 140,
             Content = _deviceDropdownList,
         };
         _deviceDropdown = new Border
         {
-            Width = 264,
-            MaxHeight = 150,
+            Width = 268,
+            MaxHeight = 148,
             Height = 0,
             Opacity = 0,
             IsHitTestVisible = false,
-            CornerRadius = new CornerRadius(10),
+            CornerRadius = new CornerRadius(12),
             Background = _dropdownBgBrush,
             BorderBrush = _subtleBorderBrush,
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 32, 0, 0),
+            Margin = new Thickness(0, 33, 0, 0),
+            RenderTransformOrigin = new Point(0.5, 0.0),
+            RenderTransform = _deviceDropdownTx,
+            Shadow = new ThemeShadow(),
+            Translation = new System.Numerics.Vector3(0, 0, 28),
             Child = dropdownScroll,
         };
         _deviceDropdown.Tapped += (_, e) => e.Handled = true;
 
-        // 2.95 卡片内分实例定时暂停弹出菜单（带内部滚动适配，对齐左下角闹钟图标正上方）
-        _alarmPopupList = new StackPanel { Spacing = 2, Padding = new Thickness(5) };
+        // 2.95 卡片内分实例定时暂停弹出菜单（从左下角按钮自下而上弹出，收回时反向向下收回，统一 5px 按钮间距）
+        _alarmPopupList = new StackPanel { Spacing = 1, Padding = new Thickness(5, 4, 5, 4) };
         var alarmScroll = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            MaxHeight = 132,
+            MaxHeight = 122,
             Content = _alarmPopupList,
         };
         _alarmPopup = new Border
         {
-            Width = 156,
-            MaxHeight = 136,
+            Width = 160,
+            MaxHeight = 124,
             Height = 0,
             Opacity = 0,
             IsHitTestVisible = false,
-            CornerRadius = new CornerRadius(10),
+            CornerRadius = new CornerRadius(12),
             Background = _dropdownBgBrush,
             BorderBrush = _subtleBorderBrush,
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 0, 52),
+            Margin = new Thickness(0, 0, 0, 59),
+            RenderTransformOrigin = new Point(0.5, 1.0),
+            RenderTransform = _alarmPopupTx,
+            Shadow = new ThemeShadow(),
+            Translation = new System.Numerics.Vector3(0, 0, 28),
             Child = alarmScroll,
         };
         _alarmPopup.Tapped += (_, e) => e.Handled = true;
@@ -1265,6 +1286,15 @@ public sealed class MediaDeckView : UserControl, IMorphView
             };
         }
 
+        // 弹出菜单 60fps 动效定时器（仅在右上/左下菜单展开或收起过渡期间运行，静止时零开销）
+        _popupAnimTimer = DispatcherQueue?.CreateTimer();
+        if (_popupAnimTimer is not null)
+        {
+            _popupAnimTimer.Interval = TimeSpan.FromMilliseconds(16);
+            _popupAnimTimer.IsRepeating = true;
+            _popupAnimTimer.Tick += (_, _) => OnPopupAnimTick();
+        }
+
         // 30fps 主视觉定时器（驱动极光波浪 / 封面轮廓光 / 胶囊歌词滚动 / 胶囊 Quietify 波形 / 音量条弹出收回动画）
         _auroraTimer = DispatcherQueue?.CreateTimer();
         if (_auroraTimer is not null)
@@ -1280,6 +1310,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
         {
             _hintDelayTimer?.Stop();
             _sourceClickTimer?.Stop();
+            _popupAnimTimer?.Stop();
             HideHint();
             // 仅在真正离开视觉树时停止动画，避免宿主短暂重挂视图导致主视觉循环永久停摆
             if (!IsLoaded)
@@ -1297,6 +1328,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
         _auroraTimer?.Stop();
         _hintDelayTimer?.Stop();
         _sourceClickTimer?.Stop();
+        _popupAnimTimer?.Stop();
     }
 
     public UIElement View => this;
@@ -1352,8 +1384,8 @@ public sealed class MediaDeckView : UserControl, IMorphView
 
     public void AnimateToCompact(TimeSpan duration)
     {
-        CloseDeviceDropdown();
-        CloseAlarmPopup();
+        CloseDeviceDropdown(immediate: true);
+        CloseAlarmPopup(immediate: true);
         _isHoveringVolBtn = false;
         _isHoveringVolPopup = false;
         _isDraggingVolBar = false;
@@ -1410,7 +1442,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
             UpdateCoverImage(null);
             UpdateAppIconImage(null);
             RebuildInstanceDots(0, -1);
-            CloseAlarmPopup();
+            CloseAlarmPopup(immediate: true);
             return;
         }
 
@@ -1422,7 +1454,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
         if (instanceChanged)
         {
             _currentInstanceId = current.Id;
-            CloseAlarmPopup();
+            CloseAlarmPopup(immediate: true);
         }
         _isPlaying = current.IsPlaying;
         _currentSourceName = current.SourceDisplayName;
@@ -1486,12 +1518,14 @@ public sealed class MediaDeckView : UserControl, IMorphView
     public void UpdateOutputDevices(IReadOnlyList<AudioDeviceInfo> devices)
     {
         _cachedDevices = devices.ToList();
-        var def = devices.FirstOrDefault(d => d.IsDefault) ?? devices.FirstOrDefault();
+        var activeDef = devices.FirstOrDefault(d => d.IsDefault);
+        var displayDev = activeDef ?? devices.FirstOrDefault();
 
-        if (def is not null)
+        if (displayDev is not null)
         {
-            _outputGlyph.Glyph = def.Glyph;
-            _btBadge.Opacity = def.IsBluetooth ? 1 : 0;
+            _outputGlyph.Glyph = displayDev.Glyph;
+            // 仅当连接了蓝牙耳机且当前正将其选为音频输出设备时，卡片态右上角耳机图标才显示蓝牙角标
+            _btBadge.Opacity = (activeDef is not null && activeDef.IsBluetooth && activeDef.Kind == AudioOutputKind.Headphone) ? 1 : 0;
         }
         else
         {
@@ -1863,13 +1897,13 @@ public sealed class MediaDeckView : UserControl, IMorphView
         double volTarget = wantVolOpen ? 1.0 : 0.0;
         if (Math.Abs(_volPopupProgress - volTarget) > 0.005)
         {
-            double step = dt / 0.16; // 约 160ms 完成弹出/收回
+            double step = dt / (wantVolOpen ? 0.115 : 0.095); // 快速自下而上弹出 / 向下收回
             _volPopupProgress = _volPopupProgress < volTarget
                 ? Math.Min(volTarget, _volPopupProgress + step)
                 : Math.Max(volTarget, _volPopupProgress - step);
 
             double ease = 1 - Math.Pow(1 - _volPopupProgress, 3);
-            _volumePopupHost.Height = 114 * ease;
+            _volumePopupHost.Height = 94 * ease;
             _volumePopupHost.Opacity = Math.Clamp(ease * 1.15, 0, 1);
             _volumePopupHost.IsHitTestVisible = _volPopupProgress > 0.15;
         }
@@ -2229,7 +2263,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
         int clamped = Math.Clamp(percent, 0, 100);
         _volumePctText.Text = $"{clamped}";
 
-        double trackH = 76.0;
+        double trackH = 60.0;
         double fillH = trackH * (clamped / 100.0);
         _volumeFillBar.Height = fillH;
         double thumbBottom = Math.Clamp(fillH - 5.5, 0, trackH - 11.0);
@@ -2243,7 +2277,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
 
     private int ComputeVolumeFromPointer(PointerRoutedEventArgs e)
     {
-        double h = _volumeTrackHitArea.ActualHeight > 0 ? _volumeTrackHitArea.ActualHeight : 76.0;
+        double h = _volumeTrackHitArea.ActualHeight > 0 ? _volumeTrackHitArea.ActualHeight : 60.0;
         var pt = e.GetCurrentPoint(_volumeTrackHitArea).Position;
         double ratioFromBottom = 1.0 - Math.Clamp(pt.Y / h, 0, 1);
         return (int)Math.Round(ratioFromBottom * 100.0);
@@ -2307,7 +2341,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
         MasterVolumeStepRequested?.Invoke(step);
     }
 
-    // ==================== 卡片内音频输出下拉菜单 + 分实例定时暂停弹出菜单 ====================
+    // ==================== 卡片内音频输出下拉菜单 + 分实例定时暂停弹出菜单（真实时钟快速上下展开/反向收回） ====================
 
     private void ToggleDeviceDropdown()
     {
@@ -2322,19 +2356,26 @@ public sealed class MediaDeckView : UserControl, IMorphView
         RebuildDeviceDropdownItems();
         _dropdownOpen = true;
         _deviceDropdown.Height = double.NaN;
-        _deviceDropdown.Opacity = 1;
         _deviceDropdown.IsHitTestVisible = true;
+        StartDevicePopupAnim(target: 1.0);
         // 展开菜单时同步触发一次后台轻量设备重刷，若有变更会自动热更新当前已打开的下拉列表
         RefreshOutputDevicesRequested?.Invoke();
     }
 
-    private void CloseDeviceDropdown()
+    private void CloseDeviceDropdown(bool immediate = false)
     {
-        if (!_dropdownOpen) return;
+        if (!_dropdownOpen && !immediate) return;
         _dropdownOpen = false;
-        _deviceDropdown.Opacity = 0;
-        _deviceDropdown.Height = 0;
         _deviceDropdown.IsHitTestVisible = false;
+        if (immediate || _popupAnimTimer is null)
+        {
+            _devicePopupProgress = 0;
+            _deviceAnimFrom = 0;
+            _deviceAnimTarget = 0;
+            ApplyPopupVisual(_deviceDropdown, _deviceDropdownTx, 0, slideOffsetY: -14);
+            return;
+        }
+        StartDevicePopupAnim(target: 0.0);
     }
 
     private void ToggleAlarmPopup()
@@ -2351,30 +2392,127 @@ public sealed class MediaDeckView : UserControl, IMorphView
         RebuildAlarmPopupItems();
         _alarmPopupOpen = true;
         _alarmPopup.Height = double.NaN;
-        _alarmPopup.Opacity = 1;
         _alarmPopup.IsHitTestVisible = true;
+        StartAlarmPopupAnim(target: 1.0);
     }
 
-    private void CloseAlarmPopup()
+    private void CloseAlarmPopup(bool immediate = false)
     {
-        if (!_alarmPopupOpen) return;
+        if (!_alarmPopupOpen && !immediate) return;
         _alarmPopupOpen = false;
-        _alarmPopup.Opacity = 0;
-        _alarmPopup.Height = 0;
         _alarmPopup.IsHitTestVisible = false;
+        if (immediate || _popupAnimTimer is null)
+        {
+            _alarmPopupProgress = 0;
+            _alarmAnimFrom = 0;
+            _alarmAnimTarget = 0;
+            ApplyPopupVisual(_alarmPopup, _alarmPopupTx, 0, slideOffsetY: 14);
+            return;
+        }
+        StartAlarmPopupAnim(target: 0.0);
+    }
+
+    private void StartDevicePopupAnim(double target)
+    {
+        _deviceAnimFrom = _devicePopupProgress;
+        _deviceAnimTarget = target;
+        _deviceAnimStartUtc = DateTimeOffset.UtcNow;
+        if (_popupAnimTimer is null)
+        {
+            _devicePopupProgress = target;
+            ApplyPopupVisual(_deviceDropdown, _deviceDropdownTx, target, slideOffsetY: -14);
+            return;
+        }
+        if (!_popupAnimTimer.IsRunning) _popupAnimTimer.Start();
+    }
+
+    private void StartAlarmPopupAnim(double target)
+    {
+        _alarmAnimFrom = _alarmPopupProgress;
+        _alarmAnimTarget = target;
+        _alarmAnimStartUtc = DateTimeOffset.UtcNow;
+        if (_popupAnimTimer is null)
+        {
+            _alarmPopupProgress = target;
+            ApplyPopupVisual(_alarmPopup, _alarmPopupTx, target, slideOffsetY: 14);
+            return;
+        }
+        if (!_popupAnimTimer.IsRunning) _popupAnimTimer.Start();
+    }
+
+    private void OnPopupAnimTick()
+    {
+        var now = DateTimeOffset.UtcNow;
+        bool devMoving = EvaluateWallClockPopup(
+            now,
+            _deviceAnimStartUtc,
+            _deviceAnimFrom,
+            _deviceAnimTarget,
+            ref _devicePopupProgress);
+        ApplyPopupVisual(_deviceDropdown, _deviceDropdownTx, _devicePopupProgress, slideOffsetY: -14);
+
+        bool alarmMoving = EvaluateWallClockPopup(
+            now,
+            _alarmAnimStartUtc,
+            _alarmAnimFrom,
+            _alarmAnimTarget,
+            ref _alarmPopupProgress);
+        ApplyPopupVisual(_alarmPopup, _alarmPopupTx, _alarmPopupProgress, slideOffsetY: 14);
+
+        if (!devMoving && !alarmMoving)
+        {
+            _popupAnimTimer?.Stop();
+        }
+    }
+
+    private static bool EvaluateWallClockPopup(
+        DateTimeOffset now,
+        DateTimeOffset startUtc,
+        double from,
+        double target,
+        ref double current)
+    {
+        if (Math.Abs(current - target) <= 0.004)
+        {
+            current = target;
+            return false;
+        }
+        // 真实时钟驱动：展开 95ms 敏捷弹出，收起 75ms 反向干脆收回，不受系统定时器抖动拖慢
+        double durationMs = target > from ? 95.0 : 75.0;
+        double t = Math.Clamp((now - startUtc).TotalMilliseconds / durationMs, 0.0, 1.0);
+        double ease = 1.0 - Math.Pow(1.0 - t, 3);
+        current = from + (target - from) * ease;
+        if (t >= 1.0)
+        {
+            current = target;
+            return false;
+        }
+        return true;
+    }
+
+    private static void ApplyPopupVisual(Border popup, CompositeTransform tx, double p, double slideOffsetY)
+    {
+        if (p <= 0.004)
+        {
+            popup.Opacity = 0;
+            popup.Height = 0;
+            popup.IsHitTestVisible = false;
+            tx.ScaleX = 1.0;
+            tx.ScaleY = 0.78;
+            tx.TranslateY = slideOffsetY;
+            return;
+        }
+
+        popup.Height = double.NaN;
+        tx.ScaleX = 1.0;
+        tx.ScaleY = 0.78 + 0.22 * p;
+        tx.TranslateY = slideOffsetY * (1.0 - p);
+        popup.Opacity = Math.Clamp(p * 1.12, 0, 1);
     }
 
     private void RebuildAlarmPopupItems()
     {
         _alarmPopupList.Children.Clear();
-        _alarmPopupList.Children.Add(new TextBlock
-        {
-            Text = "定时暂停当前实例",
-            FontSize = 10.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = _mutedBrush,
-            Margin = new Thickness(6, 2, 6, 4),
-        });
 
         var options = new (string Label, int Minutes)[]
         {
@@ -2389,45 +2527,52 @@ public sealed class MediaDeckView : UserControl, IMorphView
         {
             int m = mins;
             bool isCancelRow = m == 0;
+            bool highlightCancel = isCancelRow && _currentHasTimer;
             var rowText = new TextBlock
             {
-                Text = isCancelRow && _currentHasTimer ? $"关闭定时（剩 {FormatTime(_currentTimerRemaining)}）" : label,
+                Text = highlightCancel ? $"关闭定时（剩 {FormatTime(_currentTimerRemaining)}）" : label,
                 FontSize = 11.5,
-                Foreground = isCancelRow && _currentHasTimer ? _accentCyanBrush : _textBrush,
+                FontWeight = highlightCancel ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = highlightCancel ? _accentCyanBrush : _textBrush,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, -1, 0, 0),
             };
-            var itemBtn = new Button
+
+            var baseBg = highlightCancel ? _dropdownSelectedBrush : new SolidColorBrush(Colors.Transparent);
+            var itemRow = new Border
             {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Left,
-                Padding = new Thickness(8, 4, 8, 4),
-                Background = new SolidColorBrush(Colors.Transparent),
+                Height = 23,
+                Padding = new Thickness(8, 0, 8, 0),
+                Background = baseBg,
                 BorderBrush = new SolidColorBrush(Colors.Transparent),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(7),
-                Content = rowText,
+                CornerRadius = new CornerRadius(6),
+                Child = rowText,
             };
-            itemBtn.PointerEntered += (_, _) =>
+            itemRow.PointerEntered += (_, _) =>
             {
-                itemBtn.Background = _hoverFillBrush;
-                itemBtn.BorderBrush = _hoverBorderBrush;
+                itemRow.Background = highlightCancel ? _dropdownSelectedBrush : _hoverFillBrush;
+                itemRow.BorderBrush = highlightCancel
+                    ? new SolidColorBrush(Color.FromArgb(130, 56, 189, 248))
+                    : _hoverBorderBrush;
             };
-            itemBtn.PointerExited += (_, _) =>
+            itemRow.PointerExited += (_, _) =>
             {
-                itemBtn.Background = new SolidColorBrush(Colors.Transparent);
-                itemBtn.BorderBrush = new SolidColorBrush(Colors.Transparent);
+                itemRow.Background = baseBg;
+                itemRow.BorderBrush = new SolidColorBrush(Colors.Transparent);
             };
-            itemBtn.Tapped += (_, e) => e.Handled = true;
-            itemBtn.Click += (_, _) =>
+            itemRow.PointerPressed += (_, e) => e.Handled = true;
+            itemRow.Tapped += (_, e) =>
             {
+                e.Handled = true;
                 if (!string.IsNullOrWhiteSpace(_currentInstanceId))
                 {
                     SetSleepTimerRequested?.Invoke(_currentInstanceId, m);
                 }
                 CloseAlarmPopup();
             };
-            _alarmPopupList.Children.Add(itemBtn);
+            _alarmPopupList.Children.Add(itemRow);
         }
     }
 
@@ -2448,11 +2593,12 @@ public sealed class MediaDeckView : UserControl, IMorphView
 
         foreach (var dev in _cachedDevices)
         {
+            bool isDef = dev.IsDefault;
             var icon = new FontIcon
             {
                 Glyph = dev.Glyph,
                 FontSize = 13,
-                Foreground = dev.IsDefault ? _accentCyanBrush : _mutedBrush,
+                Foreground = isDef ? _accentCyanBrush : _mutedBrush,
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
@@ -2460,10 +2606,11 @@ public sealed class MediaDeckView : UserControl, IMorphView
             {
                 Text = dev.Name,
                 FontSize = 12,
-                FontWeight = dev.IsDefault ? FontWeights.SemiBold : FontWeights.Normal,
-                Foreground = dev.IsDefault ? _accentCyanBrush : _textBrush,
+                FontWeight = isDef ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = isDef ? _accentCyanBrush : _textBrush,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, -1, 0, 0),
             };
 
             var check = new FontIcon
@@ -2471,11 +2618,11 @@ public sealed class MediaDeckView : UserControl, IMorphView
                 Glyph = "\uE73E",
                 FontSize = 11,
                 Foreground = _accentCyanBrush,
-                Opacity = dev.IsDefault ? 1 : 0,
+                Opacity = isDef ? 1 : 0,
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            var row = new Grid { ColumnSpacing = 8 };
+            var row = new Grid { ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Stretch };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -2486,40 +2633,48 @@ public sealed class MediaDeckView : UserControl, IMorphView
             row.Children.Add(nameText);
             row.Children.Add(check);
 
-            var baseBg = dev.IsDefault ? _dropdownSelectedBrush : new SolidColorBrush(Colors.Transparent);
-            var itemBtn = new Button
+            var selHoverBg = new SolidColorBrush(_theme.IsLight
+                ? Color.FromArgb(44, 14, 165, 233)
+                : Color.FromArgb(62, 56, 189, 248));
+            var baseBg = isDef ? _dropdownSelectedBrush : new SolidColorBrush(Colors.Transparent);
+            var baseBorder = isDef
+                ? new SolidColorBrush(Color.FromArgb(75, 56, 189, 248))
+                : new SolidColorBrush(Colors.Transparent);
+
+            var itemRow = new Border
             {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                Padding = new Thickness(8, 6, 8, 6),
+                Height = 32,
+                Padding = new Thickness(9, 0, 9, 0),
                 Background = baseBg,
-                BorderBrush = new SolidColorBrush(Colors.Transparent),
+                BorderBrush = baseBorder,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(7),
-                Content = row,
+                CornerRadius = new CornerRadius(8),
+                Child = row,
             };
 
-            bool isDef = dev.IsDefault;
-            itemBtn.PointerEntered += (_, _) =>
+            itemRow.PointerEntered += (_, _) =>
             {
-                itemBtn.Background = _hoverFillBrush;
-                itemBtn.BorderBrush = _hoverBorderBrush;
+                itemRow.Background = isDef ? selHoverBg : _hoverFillBrush;
+                itemRow.BorderBrush = isDef
+                    ? new SolidColorBrush(Color.FromArgb(145, 56, 189, 248))
+                    : _hoverBorderBrush;
             };
-            itemBtn.PointerExited += (_, _) =>
+            itemRow.PointerExited += (_, _) =>
             {
-                itemBtn.Background = isDef ? _dropdownSelectedBrush : new SolidColorBrush(Colors.Transparent);
-                itemBtn.BorderBrush = new SolidColorBrush(Colors.Transparent);
+                itemRow.Background = baseBg;
+                itemRow.BorderBrush = baseBorder;
             };
-            itemBtn.Tapped += (_, e) => e.Handled = true;
+            itemRow.PointerPressed += (_, e) => e.Handled = true;
 
             var deviceId = dev.Id;
-            itemBtn.Click += (_, _) =>
+            itemRow.Tapped += (_, e) =>
             {
+                e.Handled = true;
                 SwitchOutputDeviceRequested?.Invoke(deviceId);
                 CloseDeviceDropdown();
             };
 
-            _deviceDropdownList.Children.Add(itemBtn);
+            _deviceDropdownList.Children.Add(itemRow);
         }
     }
 

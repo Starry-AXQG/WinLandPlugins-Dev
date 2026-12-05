@@ -434,11 +434,11 @@ public sealed class MediaDeckPlugin : IslandPluginBase
         int raw = Settings.Get("visual_effect_mode", 0);
         var mode = raw switch
         {
-            1 => VisualEffectMode.AlbumContour,
+            1 => VisualEffectMode.AuroraWave,
             2 => VisualEffectMode.Off,
-            _ => VisualEffectMode.AuroraWave,
+            _ => VisualEffectMode.AlbumContour,
         };
-        double reactivity = Math.Clamp(Settings.Get("contour_reactivity", 100), 0, 500) / 100.0;
+        double reactivity = Math.Clamp(Settings.Get("contour_reactivity", 150), 0, 500) / 100.0;
         bool glowOn = Settings.Get("cursor_glow_enabled", true);
         double glowSize = Math.Clamp(Settings.Get("cursor_glow_size", 96), 40, 320);
         double glowOpacity = Math.Clamp(Settings.Get("cursor_glow_opacity", 30), 5, 100) / 100.0;
@@ -559,10 +559,10 @@ public sealed class MediaDeckPlugin : IslandPluginBase
 
         panel.Children.Add(MakeToggleCard("在灵动岛上显示", "enabled", true));
 
-        // 视觉特效模式选择（极光流光波浪 vs 专辑封面物理轮廓光 vs 关闭）+ 轮廓光音频律动强度滑动条（0–500%）
+        // 视觉特效模式选择（默认：专辑封面轮廓光置于首位；轮廓光音频律动强度默认 150%，范围 0–500%）
         bool loadingVisual = true;
         int initVisualMode = Math.Clamp(Settings.Get("visual_effect_mode", 0), 0, 2);
-        int initReactivity = Math.Clamp(Settings.Get("contour_reactivity", 100), 0, 500);
+        int initReactivity = Math.Clamp(Settings.Get("contour_reactivity", 150), 0, 500);
 
         var visualCombo = new ComboBox
         {
@@ -570,8 +570,8 @@ public sealed class MediaDeckPlugin : IslandPluginBase
             MinWidth = 340,
             Items =
             {
-                "流光极光波浪（随音频频率起伏流动）",
                 "专辑封面轮廓光（取封面多色底部向内渐变光束）",
+                "流光极光波浪（随音频频率起伏流动）",
                 "关闭背景视觉效果",
             },
             SelectedIndex = initVisualMode,
@@ -586,13 +586,13 @@ public sealed class MediaDeckPlugin : IslandPluginBase
             Value = initReactivity,
             MaxWidth = 340,
             HorizontalAlignment = HorizontalAlignment.Left,
-            Visibility = initVisualMode == 1 ? Visibility.Visible : Visibility.Collapsed,
+            Visibility = initVisualMode == 0 ? Visibility.Visible : Visibility.Collapsed,
         };
 
         visualCombo.SelectionChanged += (_, _) =>
         {
             if (loadingVisual || visualCombo.SelectedIndex < 0) return;
-            reactivitySlider.Visibility = visualCombo.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            reactivitySlider.Visibility = visualCombo.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
             if (visualCombo.SelectedIndex != Settings.Get("visual_effect_mode", 0))
             {
                 Settings.Set("visual_effect_mode", visualCombo.SelectedIndex);
@@ -602,7 +602,7 @@ public sealed class MediaDeckPlugin : IslandPluginBase
         {
             int val = Math.Clamp((int)Math.Round(e.NewValue), 0, 500);
             reactivitySlider.Header = val == 0 ? "轮廓光音频律动强度：0%（静态光）" : $"轮廓光音频律动强度：{val}%";
-            if (!loadingVisual && val != Settings.Get("contour_reactivity", 100))
+            if (!loadingVisual && val != Settings.Get("contour_reactivity", 150))
             {
                 Settings.Set("contour_reactivity", val);
             }

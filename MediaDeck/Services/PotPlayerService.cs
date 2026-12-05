@@ -19,6 +19,7 @@ public sealed record PotPlayerInstanceSnapshot
     public TimeSpan Position { get; init; }
     public TimeSpan Duration { get; init; }
     public byte[]? ThumbnailBytes { get; init; }
+    public bool IsCoverPending { get; init; }
     public byte[]? AppIconBytes { get; init; }
 }
 
@@ -63,7 +64,12 @@ public sealed class PotPlayerService : IDisposable
     private readonly Action<string> _log;
     private readonly ConcurrentDictionary<string, CachedTrackMeta> _trackMetaCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte[]?> _exeIconCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<IntPtr, int> _initRetryCounts = new();
+    private readonly ConcurrentDictionary<IntPtr, DateTimeOffset> _missingPathFirstSeen = new();
     private readonly BlockingCollection<Action> _ipcQueue = new();
+
+    /// <summary>最近一次轮询是否发现尚处于启动/加载瞬态的 PotPlayer 窗口（供上层安排短期快速复查）。</summary>
+    public bool NeedsFastFollowUp { get; private set; }
     private readonly Thread _ipcThread;
     private readonly WndProcDelegate _wndProcDelegate;
 
@@ -236,6 +242,7 @@ public sealed class PotPlayerService : IDisposable
     public async Task<List<PotPlayerInstanceSnapshot>> GetActiveInstancesAsync()
     {
         var result = new List<PotPlayerInstanceSnapshot>();
+        NeedsFastFollowUp = false;
         if (_disposed) return result;
 
         var hwnds = new List<(IntPtr Hwnd, int Pid, string WindowTitle)>();
@@ -260,15 +267,37 @@ public sealed class PotPlayerService : IDisposable
             return true;
         }, IntPtr.Zero);
 
+        var aliveHwnds = new HashSet<IntPtr>(hwnds.Select(x => x.Hwnd));
+        foreach (var stale in _initRetryCounts.Keys.Where(k => !aliveHwnds.Contains(k)).ToList())
+        {
+            _initRetryCounts.TryRemove(stale, out _);
+        }
+        foreach (var stale in _missingPathFirstSeen.Keys.Where(k => !aliveHwnds.Contains(k)).ToList())
+        {
+            _missingPathFirstSeen.TryRemove(stale, out _);
+        }
+
         foreach (var (hWnd, pid, winTitle) in hwnds)
         {
             try
             {
                 if (SendMessageTimeout(hWnd, WM_USER, POT_GET_PLAY_STATUS, IntPtr.Zero, SMTO_ABORTIFHUNG, 200, out IntPtr statusRes) == IntPtr.Zero)
+                {
+                    int c = _initRetryCounts.AddOrUpdate(hWnd, 1, (_, prev) => prev + 1);
+                    if (c <= 10) NeedsFastFollowUp = true;
                     continue;
+                }
 
                 long status = statusRes.ToInt64(); // -1/0 = Stopped, 1 = Paused, 2 = Playing
-                if (status <= 0) continue; // 仅展示已加载媒体的播放/暂停窗口
+                if (status <= 0)
+                {
+                    // 新打开的窗口解码器尚未切入 Playing 状态时允许有限次快速追帧（避免空置停止窗口无限高频轮询）
+                    int c = _initRetryCounts.AddOrUpdate(hWnd, 1, (_, prev) => prev + 1);
+                    if (c <= 10) NeedsFastFollowUp = true;
+                    continue;
+                }
+
+                _initRetryCounts.TryRemove(hWnd, out _);
 
                 bool isPlaying = status == 2;
                 long totalMs = SendMessageTimeout(hWnd, WM_USER, POT_GET_TOTAL_TIME, IntPtr.Zero, SMTO_ABORTIFHUNG, 200, out IntPtr totRes) != IntPtr.Zero
@@ -300,14 +329,26 @@ public sealed class PotPlayerService : IDisposable
                 string artist = "";
                 string album = "";
                 byte[]? coverBytes = null;
+                bool isCoverPending = false;
 
                 if (!string.IsNullOrWhiteSpace(fullPath) && File.Exists(fullPath))
                 {
+                    _missingPathFirstSeen.TryRemove(hWnd, out _);
                     var meta = await GetOrLoadTrackMetaAsync(fullPath).ConfigureAwait(false);
                     title = meta.Title;
                     artist = meta.Artist;
                     album = meta.Album;
                     coverBytes = meta.CoverBytes;
+                }
+                else
+                {
+                    // 刚切入播放态但首拍 WM_COPYDATA 尚未拿到文件路径：短暂挂起封面染色并安排快速复查
+                    var firstSeen = _missingPathFirstSeen.GetOrAdd(hWnd, _ => DateTimeOffset.UtcNow);
+                    if ((DateTimeOffset.UtcNow - firstSeen).TotalMilliseconds < 650)
+                    {
+                        isCoverPending = true;
+                        NeedsFastFollowUp = true;
+                    }
                 }
 
                 if (string.IsNullOrWhiteSpace(title))
@@ -336,6 +377,7 @@ public sealed class PotPlayerService : IDisposable
                     Position = TimeSpan.FromMilliseconds(curMs),
                     Duration = TimeSpan.FromMilliseconds(totalMs),
                     ThumbnailBytes = coverBytes,
+                    IsCoverPending = coverBytes is null && isCoverPending,
                     AppIconBytes = appIcon,
                 });
             }

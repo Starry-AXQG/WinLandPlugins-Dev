@@ -135,8 +135,8 @@ public sealed class MediaDeckSpotlightView : UserControl
     private bool _hintVisible;
 
     // 视觉配置（与主卡片同步）
-    private VisualEffectMode _visualMode = VisualEffectMode.AuroraWave;
-    private double _contourReactivity = 0.50;
+    private VisualEffectMode _visualMode = VisualEffectMode.AlbumContour;
+    private double _contourReactivity = 1.50;
     private bool _cursorGlowEnabled = true;
     private double _cursorGlowSize = 96.0;
     private double _cursorGlowOpacity = 0.30;

@@ -107,8 +107,8 @@ public sealed class SpotlightMediaCard : UserControl
     private double _cursorGlowOpacity = 0.30;
 
     // 特效状态
-    private VisualEffectMode _visualMode = VisualEffectMode.AuroraWave;
-    private double _contourReactivity = 0.50;
+    private VisualEffectMode _visualMode = VisualEffectMode.AlbumContour;
+    private double _contourReactivity = 1.50;
     private double _phase1;
     private double _phase2 = 1.8;
     private double _phase3 = 3.6;
@@ -171,6 +171,7 @@ public sealed class SpotlightMediaCard : UserControl
     // 数据缓存
     private byte[]? _lastCoverBytes;
     private byte[]? _lastAppIconBytes;
+    private bool _awaitingCover;
     private string _sourceName = "媒体播放器";
     private bool _isPlaying;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer? _sourceClickTimer;
@@ -235,6 +236,7 @@ public sealed class SpotlightMediaCard : UserControl
         _auroraWaveLayer = new Grid
         {
             IsHitTestVisible = false,
+            Opacity = 0,
             Children = { _waveRibbon1, _waveRibbon2, _waveRibbon3 },
         };
 
@@ -261,7 +263,7 @@ public sealed class SpotlightMediaCard : UserControl
         _contourGlowLayer = new Grid
         {
             IsHitTestVisible = false,
-            Opacity = 0,
+            Opacity = 1,
             Children = { _inwardCenterBeamHost, _inwardAccentBeamHost, _dyeOverlayHost },
         };
 
@@ -819,7 +821,7 @@ public sealed class SpotlightMediaCard : UserControl
         _lastTrackKey = trackKey;
 
         UpdateTimerDisplay(hasTimer, timerRemaining);
-        UpdateCoverImage(info.ThumbnailBytes, force: trackChanged);
+        UpdateCoverImage(info.ThumbnailBytes, info.IsCoverPending, force: trackChanged);
         UpdateAppIconImage(info.AppIconBytes);
     }
 
@@ -1355,22 +1357,42 @@ public sealed class SpotlightMediaCard : UserControl
         UpdateProgressVisual(_lastRatio);
     }
 
-    private async void UpdateCoverImage(byte[]? bytes, bool force = false)
+    private async void UpdateCoverImage(byte[]? bytes, bool isCoverPending, bool force = false)
     {
-        if (!force && ReferenceEquals(bytes, _lastCoverBytes)) return;
-        _lastCoverBytes = bytes;
-        int ver = ++_coverLoadVer;
-
         if (bytes is null || bytes.Length == 0)
         {
+            if (!force && _lastCoverBytes is null && (!_awaitingCover || isCoverPending))
+            {
+                return;
+            }
+
+            _lastCoverBytes = null;
+            ++_coverLoadVer;
             _coverHost.Background = null;
             _coverFallback.Opacity = 1;
+
+            if (isCoverPending)
+            {
+                _awaitingCover = true;
+                return;
+            }
+
+            _awaitingCover = false;
             BeginContourPaletteTransition(
                 Color.FromArgb(255, 56, 189, 248),
                 Color.FromArgb(255, 168, 85, 247),
                 Color.FromArgb(255, 236, 72, 153));
             return;
         }
+
+        if (!force && !_awaitingCover && ReferenceEquals(bytes, _lastCoverBytes))
+        {
+            return;
+        }
+
+        _lastCoverBytes = bytes;
+        _awaitingCover = false;
+        int ver = ++_coverLoadVer;
         try
         {
             var (bmp, palette) = await MediaDeckView.DecodeCenterCroppedCoverAsync(bytes, computePalette: true);

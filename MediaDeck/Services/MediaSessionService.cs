@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices.WindowsRuntime;
+using Windows.Foundation;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
 
@@ -26,6 +27,7 @@ public sealed record MediaInstanceInfo
     public TimeSpan Duration { get; init; }
     public DateTimeOffset TimelineUpdatedAt { get; init; } = DateTimeOffset.UtcNow;
     public byte[]? ThumbnailBytes { get; init; }
+    public bool IsCoverPending { get; init; }
     public byte[]? AppIconBytes { get; init; }
     internal GlobalSystemMediaTransportControlsSession? SmtcSession { get; init; }
 
@@ -43,12 +45,12 @@ public sealed record MediaInstanceInfo
 }
 
 /// <summary>
-/// 重构后的多实例媒体会话服务：
+/// 多实例媒体会话服务：
 ///   1. 与系统媒体管理器同源：通过 Shell AppsFolder 解析 Zen/Firefox 哈希 AUMID、Spotify 等应用名与真图标；
-///   2. 稳定多实例排序：
-///      · 新实例加入时插入首位（原有实例依次后移）；
-///      · 某实例从暂停变为播放时，与第 1 位交换位置；
-///      · 选中态按稳定实例 ID 跟踪，点击播放绝不跳卡或乱序；
+///   2. 胶囊与卡片实例对齐规则：
+///      · 队列顺序：最新打开的媒体实例插入队列最前（保持打开先后顺序，播放/暂停不乱序）；
+///      · 胶囊展示：优先展示正在播放的活跃实例，同状态下最新打开的实例优先；
+///      · 默认展开卡片：若胶囊当前展示的实例未变，保留用户手动切换到的卡片；一旦胶囊展示实例发生变化，自动将默认卡片重置对齐至胶囊当前实例；
 ///   3. 网易云等非 SMTC 播放器兜底：内置本地播放计时器驱动歌词滚动 + 定向 WM_APPCOMMAND 控制，不误触 QQ 音乐。
 /// </summary>
 public sealed class MediaSessionService : IDisposable
@@ -78,6 +80,8 @@ public sealed class MediaSessionService : IDisposable
         byte[]? SuppressedPrevThumb,
         DateTimeOffset TrackChangedAt);
 
+    private const double SmtcCoverPendingWindowMs = 680.0;
+
     private readonly AudioDeviceService _audioService;
     private readonly LyricsService _lyricsService;
     private readonly NetEaseElogService _netEaseElog;
@@ -90,15 +94,21 @@ public sealed class MediaSessionService : IDisposable
     private readonly ConcurrentDictionary<string, SmtcCachedProps> _smtcLastGoodProps = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (int Pid, string? ExePath, long CachedAtTicks)> _procLookupCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _smtcErrorLogThrottle = new(StringComparer.OrdinalIgnoreCase);
-    private int _coverFollowUpPending;
+    private readonly Dictionary<GlobalSystemMediaTransportControlsSession, (TypedEventHandler<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs> PropHandler, TypedEventHandler<GlobalSystemMediaTransportControlsSession, PlaybackInfoChangedEventArgs> PlayHandler)> _sessionHandlers = [];
+    private int _potSmtcColdStartRetries;
+    private int _fastRefreshPending;
+    private int _expiryRefreshPending;
 
-    // 稳定的有序实例表与播放状态记忆
+    // 按打开新旧排列的稳定实例队列（最新打开在前）与最后活跃播放序号记录
     private readonly List<string> _orderedKeys = [];
-    private readonly Dictionary<string, bool> _wasPlayingMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _lastActiveSeq = new(StringComparer.OrdinalIgnoreCase);
+    private long _activeSeqCounter;
 
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
     private List<MediaInstanceInfo> _instances = [];
+    private MediaInstanceInfo? _compactInstance;
     private string? _selectedKey;
+    private string? _lastCompactKey;
     private string _lastLoggedSummary = "";
     private bool _disposed;
 
@@ -137,24 +147,18 @@ public sealed class MediaSessionService : IDisposable
     }
 
     /// <summary>
-    /// 胶囊形态展示的实例：与卡片一致按新旧（最近活跃）排序，但优先展示正在播放的实例
-    /// （例如最新实例暂停、第二实例仍在播放时，胶囊自动切换显示第二实例；若全部暂停则显示最新实例）。
+    /// 胶囊形态展示的实例：
+    ///   1. 优先展示正在播放的活跃实例，多个播放中实例优先展示最新打开的；
+    ///   2. 全部实例暂停时，优先展示最后一次活跃（播放过）的实例；若均未播放过则展示最新打开的实例。
     /// </summary>
-    public MediaInstanceInfo? CompactInstance
-    {
-        get
-        {
-            var list = _instances;
-            if (list.Count == 0) return null;
-            return list.FirstOrDefault(x => x.IsPlaying) ?? list[0];
-        }
-    }
+    public MediaInstanceInfo? CompactInstance => _compactInstance;
 
     public MediaSessionService(AudioDeviceService audioService, LyricsService lyricsService, Action<string> log)
     {
         _audioService = audioService;
         _lyricsService = lyricsService;
         _netEaseElog = new NetEaseElogService(log);
+        _netEaseElog.CoverDownloaded += () => RequestFastRefresh(25);
         _potPlayer = new PotPlayerService(log);
         _log = log;
     }
@@ -205,17 +209,32 @@ public sealed class MediaSessionService : IDisposable
             var snapshotMap = new Dictionary<string, MediaInstanceInfo>(StringComparer.OrdinalIgnoreCase);
             var smtcCoveredHints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var dupCounter = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            bool sawPotPlayerSmtc = false;
 
             // 1) 主通道：优先在原始调度上下文中枚举全部 SMTC 会话（确保 Edge/Chrome/Firefox/Zen 的 TryGetMediaPropertiesAsync 稳定返回标题与封面）
             if (_manager is not null)
             {
                 var sessions = _manager.GetSessions();
+                SyncSmtcSessionSubscriptions(sessions);
                 for (int i = 0; i < sessions.Count; i++)
                 {
                     var s = sessions[i];
                     try
                     {
                         var appId = s.SourceAppUserModelId ?? $"unknown-{i}";
+
+                        // PotPlayer 会向 SMTC 塞入深灰色默认占位封面，且冷启动首拍早于窗口播放态就绪；
+                        // 此处直接屏蔽其 SMTC 会话进入列表，统一交由下方 PotPlayerService 原生多实例通道接管，彻底消除首开「先灰后粉紫」双闪。
+                        if (appId.Contains("PotPlayer", StringComparison.OrdinalIgnoreCase))
+                        {
+                            sawPotPlayerSmtc = true;
+                            smtcCoveredHints.Add("PotPlayer");
+                            smtcCoveredHints.Add("PotPlayerMini64");
+                            smtcCoveredHints.Add("PotPlayerMini");
+                            smtcCoveredHints.Add(PolicyConfigInterop.CleanProcessHint(appId));
+                            continue;
+                        }
+
                         dupCounter.TryGetValue(appId, out int count);
                         dupCounter[appId] = count + 1;
                         string stableId = count == 0 ? $"smtc:{appId}" : $"smtc:{appId}#{count}";
@@ -237,18 +256,13 @@ public sealed class MediaSessionService : IDisposable
                 }
             }
 
-            // 1.5) PotPlayer 原生多实例 Win32 IPC 通道（置于 SMTC 之后执行，不影响浏览器 SMTC 上下文；接管后替换易冲突的 PotPlayer SMTC 会话）
+            // 1.5) PotPlayer 原生多实例 Win32 IPC 通道（置于 SMTC 之后执行，不影响浏览器 SMTC 上下文）
             try
             {
                 var potInstances = await _potPlayer.GetActiveInstancesAsync().ConfigureAwait(false);
                 if (potInstances.Count > 0)
                 {
-                    var potSmtcKeys = snapshotMap
-                        .Where(kv => kv.Value.SourceAppId.Contains("PotPlayer", StringComparison.OrdinalIgnoreCase))
-                        .Select(kv => kv.Key)
-                        .ToList();
-                    foreach (var pk in potSmtcKeys) snapshotMap.Remove(pk);
-
+                    _potSmtcColdStartRetries = 0;
                     foreach (var p in potInstances)
                     {
                         string potId = $"potplayer:{p.Hwnd.ToInt64():X}";
@@ -269,12 +283,31 @@ public sealed class MediaSessionService : IDisposable
                             Duration = p.Duration,
                             TimelineUpdatedAt = DateTimeOffset.UtcNow,
                             ThumbnailBytes = p.ThumbnailBytes,
+                            IsCoverPending = p.IsCoverPending,
                             AppIconBytes = p.AppIconBytes,
                         };
                     }
                     smtcCoveredHints.Add("PotPlayer");
                     smtcCoveredHints.Add("PotPlayerMini64");
                     smtcCoveredHints.Add("PotPlayerMini");
+
+                    if (_potPlayer.NeedsFastFollowUp)
+                    {
+                        RequestFastRefresh(90);
+                    }
+                }
+                else if (_potPlayer.NeedsFastFollowUp)
+                {
+                    RequestFastRefresh(90);
+                }
+                else if (sawPotPlayerSmtc && _potSmtcColdStartRetries < 10)
+                {
+                    _potSmtcColdStartRetries++;
+                    RequestFastRefresh(90);
+                }
+                else if (!sawPotPlayerSmtc)
+                {
+                    _potSmtcColdStartRetries = 0;
                 }
             }
             catch { }
@@ -306,11 +339,8 @@ public sealed class MediaSessionService : IDisposable
                 catch { }
             }
 
-            // 3) 维护稳定有序列表 _orderedKeys：
-            //    - 移除已消失的实例
+            // 3) 维护稳定卡片队列 _orderedKeys（仅按打开新旧往前插入，不在播放/暂停时打乱队列顺序）
             _orderedKeys.RemoveAll(k => !snapshotMap.ContainsKey(k));
-
-            //    - 新加入的实例插入首位（其余顺延后移）
             foreach (var kv in snapshotMap)
             {
                 if (!_orderedKeys.Contains(kv.Key, StringComparer.OrdinalIgnoreCase))
@@ -319,31 +349,14 @@ public sealed class MediaSessionService : IDisposable
                 }
             }
 
-            //    - 检测「从暂停 -> 播放」的状态跃迁：与第 1 位交换位置
-            foreach (var kv in snapshotMap)
-            {
-                bool wasPlaying = _wasPlayingMap.TryGetValue(kv.Key, out var prevP) && prevP;
-                bool nowPlaying = kv.Value.IsPlaying;
-                _wasPlayingMap[kv.Key] = nowPlaying;
-
-                if (!wasPlaying && nowPlaying)
-                {
-                    int idx = _orderedKeys.FindIndex(k => string.Equals(k, kv.Key, StringComparison.OrdinalIgnoreCase));
-                    if (idx > 0)
-                    {
-                        (_orderedKeys[0], _orderedKeys[idx]) = (_orderedKeys[idx], _orderedKeys[0]);
-                    }
-                }
-            }
-
-            // 清理已消失实例的状态记录与 SMTC 封面缓存（杜绝浏览器重启后命中旧进程残留封面）
-            var staleKeys = _wasPlayingMap.Keys.Where(k => !snapshotMap.ContainsKey(k)).ToList();
-            foreach (var sk in staleKeys) _wasPlayingMap.Remove(sk);
+            // 清理已消失实例的活跃记录与 SMTC 封面缓存（杜绝浏览器重启后命中旧进程残留封面）
+            var staleActiveKeys = _lastActiveSeq.Keys.Where(k => !snapshotMap.ContainsKey(k)).ToList();
+            foreach (var sk in staleActiveKeys) _lastActiveSeq.Remove(sk);
 
             var staleSmtcKeys = _smtcLastGoodProps.Keys.Where(k => !snapshotMap.ContainsKey(k)).ToList();
             foreach (var sk in staleSmtcKeys) _smtcLastGoodProps.TryRemove(sk, out _);
 
-            // 按 _orderedKeys 组装最终列表
+            // 按 _orderedKeys 组装最终队列（最新打开在前）
             var orderedList = new List<MediaInstanceInfo>(_orderedKeys.Count);
             foreach (var key in _orderedKeys)
             {
@@ -353,17 +366,58 @@ public sealed class MediaSessionService : IDisposable
                 }
             }
 
-            _instances = orderedList;
+            // 从旧到新刷新正在播放实例的活跃序号（同拍都在播放时，最新打开的实例获得更大序号；先后暂停时，最后仍在播放的实例获得最大序号）
+            for (int i = orderedList.Count - 1; i >= 0; i--)
+            {
+                if (orderedList[i].IsPlaying)
+                {
+                    _lastActiveSeq[orderedList[i].Id] = ++_activeSeqCounter;
+                }
+            }
 
-            // 若当前选中实例已关闭或尚未选中，默认选中第 1 位
+            // 计算当前胶囊展示实例：
+            //   1) 正在播放的实例优先（多个播放中取最新打开的，即 orderedList 中排最前的播放实例）；
+            //   2) 全部暂停时取最后一次活跃（_lastActiveSeq 最大）的实例；若均未活跃过则取最新打开的 orderedList[0]。
+            MediaInstanceInfo? resolvedCompact = null;
+            if (orderedList.Count > 0)
+            {
+                resolvedCompact = orderedList.FirstOrDefault(x => x.IsPlaying);
+                if (resolvedCompact is null)
+                {
+                    long bestSeq = 0;
+                    foreach (var item in orderedList)
+                    {
+                        if (_lastActiveSeq.TryGetValue(item.Id, out long seq) && seq > bestSeq)
+                        {
+                            bestSeq = seq;
+                            resolvedCompact = item;
+                        }
+                    }
+                    resolvedCompact ??= orderedList[0];
+                }
+            }
+
+            _instances = orderedList;
+            _compactInstance = resolvedCompact;
+
+            // 若胶囊展示实例发生变化，自动将默认展开卡片重置为胶囊当前展示的媒体实例；
+            // 若胶囊展示实例未变化，保留用户手动切换到的卡片（原选中卡片已关闭时回退到胶囊实例）。
+            var newCompactKey = resolvedCompact?.Id;
+            bool compactChanged = !string.Equals(_lastCompactKey, newCompactKey, StringComparison.OrdinalIgnoreCase);
+            _lastCompactKey = newCompactKey;
+
             if (orderedList.Count == 0)
             {
                 _selectedKey = null;
             }
+            else if (compactChanged && !string.IsNullOrEmpty(newCompactKey))
+            {
+                _selectedKey = newCompactKey;
+            }
             else if (string.IsNullOrEmpty(_selectedKey) ||
                      !orderedList.Any(x => string.Equals(x.Id, _selectedKey, StringComparison.OrdinalIgnoreCase)))
             {
-                _selectedKey = orderedList[0].Id;
+                _selectedKey = newCompactKey ?? orderedList[0].Id;
             }
 
             var summary = string.Join(" | ", orderedList.Select(x => $"{x.SourceDisplayName}:{(x.IsPlaying ? "▶" : "⏸")}"));
@@ -695,6 +749,7 @@ public sealed class MediaSessionService : IDisposable
         }
 
         byte[]? thumbBytes = freshThumbBytes;
+        bool isCoverPending = false;
         _smtcLastGoodProps.TryGetValue(stableId, out var prevCached);
 
         if (!string.IsNullOrWhiteSpace(title))
@@ -711,10 +766,13 @@ public sealed class MediaSessionService : IDisposable
                 ? prevCached!.SuppressedPrevThumb
                 : (prevCached?.Thumb ?? prevCached?.SuppressedPrevThumb);
 
-            if (!sameTrack && prevCached is not null)
+            if (!sameTrack)
             {
-                // 曲目刚发生切换：安排 400ms 后快速追帧，第一时间捕获浏览器异步下载完成的新封面
-                ScheduleCoverFollowUp(400);
+                // 曲目刚发生切换：若首拍尚未拿到新封面，安排快速追帧捕获异步写入的新缩略图
+                if (thumbBytes is null)
+                {
+                    RequestFastRefresh(200);
+                }
             }
 
             bool sameNonEmptyAlbum = !string.IsNullOrWhiteSpace(album) &&
@@ -729,7 +787,7 @@ public sealed class MediaSessionService : IDisposable
                 thumbBytes.AsSpan().SequenceEqual(suppressedPrev))
             {
                 thumbBytes = null;
-                ScheduleCoverFollowUp(450);
+                RequestFastRefresh(220);
             }
             else if (thumbBytes is not null &&
                      prevCached?.Thumb is not null &&
@@ -742,6 +800,17 @@ public sealed class MediaSessionService : IDisposable
             {
                 // 已拿到全新封面字节，解除上一首残留屏蔽参考
                 suppressedPrev = null;
+            }
+
+            if (thumbBytes is null)
+            {
+                double sinceChangeMs = (DateTimeOffset.UtcNow - trackChangedAt).TotalMilliseconds;
+                if (sinceChangeMs < SmtcCoverPendingWindowMs)
+                {
+                    isCoverPending = true;
+                    int remainMs = Math.Max(80, (int)Math.Ceiling(SmtcCoverPendingWindowMs - sinceChangeMs) + 35);
+                    SchedulePendingWindowExpiry(remainMs);
+                }
             }
 
             _smtcLastGoodProps[stableId] = new SmtcCachedProps(
@@ -799,6 +868,7 @@ public sealed class MediaSessionService : IDisposable
             Duration = timeline?.EndTime ?? TimeSpan.Zero,
             TimelineUpdatedAt = timeline?.LastUpdatedTime ?? DateTimeOffset.UtcNow,
             ThumbnailBytes = thumbBytes,
+            IsCoverPending = thumbBytes is null && isCoverPending,
             AppIconBytes = iconBytes,
             SmtcSession = session,
         };
@@ -817,7 +887,7 @@ public sealed class MediaSessionService : IDisposable
         // 1) 网易云音乐专属 elog + playingList 深度解析（支持精准播放/暂停状态、真实封面、真实时长与 Seek 同步）
         if (ms.ProcessName.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase))
         {
-            var elogSnap = _netEaseElog.PollSnapshot(ms.IsActive, ms.IsGeneratingSound, rawTitle);
+            var elogSnap = await _netEaseElog.PollSnapshotAsync(ms.IsActive, ms.IsGeneratingSound, rawTitle).ConfigureAwait(false);
             if (elogSnap is not null)
             {
                 return new MediaInstanceInfo
@@ -838,6 +908,7 @@ public sealed class MediaSessionService : IDisposable
                     Duration = elogSnap.Duration,
                     TimelineUpdatedAt = elogSnap.UpdatedAt,
                     ThumbnailBytes = elogSnap.CoverBytes,
+                    IsCoverPending = elogSnap.IsCoverPending,
                     AppIconBytes = iconBytes,
                 };
             }
@@ -906,20 +977,81 @@ public sealed class MediaSessionService : IDisposable
         };
     }
 
-    private void ScheduleCoverFollowUp(int delayMs)
+    private void SyncSmtcSessionSubscriptions(IReadOnlyList<GlobalSystemMediaTransportControlsSession> currentSessions)
+    {
+        var activeSet = new HashSet<GlobalSystemMediaTransportControlsSession>(currentSessions);
+
+        var removed = _sessionHandlers.Keys.Where(s => !activeSet.Contains(s)).ToList();
+        foreach (var oldSession in removed)
+        {
+            if (_sessionHandlers.Remove(oldSession, out var oldPair))
+            {
+                try { oldSession.MediaPropertiesChanged -= oldPair.PropHandler; } catch { }
+                try { oldSession.PlaybackInfoChanged -= oldPair.PlayHandler; } catch { }
+            }
+        }
+
+        foreach (var s in currentSessions)
+        {
+            if (_sessionHandlers.ContainsKey(s)) continue;
+            TypedEventHandler<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs> propHandler =
+                (_, _) =>
+                {
+                    _potSmtcColdStartRetries = 0;
+                    RequestFastRefresh(65);
+                };
+            TypedEventHandler<GlobalSystemMediaTransportControlsSession, PlaybackInfoChangedEventArgs> playHandler =
+                (_, _) =>
+                {
+                    _potSmtcColdStartRetries = 0;
+                    RequestFastRefresh(65);
+                };
+            try
+            {
+                s.MediaPropertiesChanged += propHandler;
+                s.PlaybackInfoChanged += playHandler;
+                _sessionHandlers[s] = (propHandler, playHandler);
+            }
+            catch { }
+        }
+    }
+
+    private void RequestFastRefresh(int delayMs)
     {
         if (_disposed) return;
-        if (Interlocked.CompareExchange(ref _coverFollowUpPending, 1, 0) != 0) return;
+        if (Interlocked.CompareExchange(ref _fastRefreshPending, 1, 0) != 0) return;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(delayMs).ConfigureAwait(false);
+                await Task.Delay(Math.Max(15, delayMs)).ConfigureAwait(false);
             }
             finally
             {
-                Interlocked.Exchange(ref _coverFollowUpPending, 0);
+                Interlocked.Exchange(ref _fastRefreshPending, 0);
+            }
+            if (!_disposed)
+            {
+                await RefreshAsync().ConfigureAwait(false);
+            }
+        });
+    }
+
+    private void SchedulePendingWindowExpiry(int delayMs)
+    {
+        if (_disposed) return;
+        if (Interlocked.CompareExchange(ref _expiryRefreshPending, 1, 0) != 0) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(Math.Max(60, delayMs)).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _expiryRefreshPending, 0);
             }
             if (!_disposed)
             {
@@ -1019,6 +1151,12 @@ public sealed class MediaSessionService : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        foreach (var kv in _sessionHandlers)
+        {
+            try { kv.Key.MediaPropertiesChanged -= kv.Value.PropHandler; } catch { }
+            try { kv.Key.PlaybackInfoChanged -= kv.Value.PlayHandler; } catch { }
+        }
+        _sessionHandlers.Clear();
         _potPlayer.Dispose();
         _netEaseElog.Dispose();
         _refreshGate.Dispose();

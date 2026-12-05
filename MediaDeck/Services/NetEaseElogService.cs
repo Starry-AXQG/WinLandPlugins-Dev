@@ -17,7 +17,8 @@ public sealed record NetEaseTrackSnapshot(
     TimeSpan Duration,
     DateTimeOffset UpdatedAt,
     string? CoverUrl,
-    byte[]? CoverBytes);
+    byte[]? CoverBytes,
+    bool IsCoverPending);
 
 /// <summary>
 /// 网易云音乐 3.x 深度状态追踪服务（移植自 MIT 开源方案 netease-cloudmusic-detector）：
@@ -57,9 +58,13 @@ public sealed partial class NetEaseElogService : IDisposable
     private readonly Action<string> _log;
     private readonly HttpClient _http;
     private readonly ConcurrentDictionary<string, byte[]?> _coverCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> _coverInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Task<byte[]?>> _coverTasks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _coverFailCooldown = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TrackMeta> _playingListMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _playingListOrder = [];
+
+    /// <summary>当前曲目封面异步下载完成时触发，供上层立即刷新 UI 而无需苦等轮询。</summary>
+    public event Action? CoverDownloaded;
 
     private string? _elogPath;
     private string? _playingListPath;
@@ -109,8 +114,8 @@ public sealed partial class NetEaseElogService : IDisposable
         return 0x91;
     }
 
-    /// <summary>轮询增量日志并返回当前网易云快照。若网易云未运行或无日志则返回 null。</summary>
-    public NetEaseTrackSnapshot? PollSnapshot(
+    /// <summary>轮询增量日志并返回当前网易云快照（新歌封面未命中缓存时短等最多 120ms，超时则标记 IsCoverPending 并在下载完成瞬间回调）。</summary>
+    public async Task<NetEaseTrackSnapshot?> PollSnapshotAsync(
         bool audioSessionActive,
         bool audioSessionGeneratingSound,
         string? windowTitleFallback)
@@ -224,12 +229,32 @@ public sealed partial class NetEaseElogService : IDisposable
         if (string.IsNullOrWhiteSpace(title)) return null;
 
         byte[]? coverBytes = null;
+        bool isCoverPending = false;
         var coverUrl = _track?.CoverUrl;
+        if (!string.IsNullOrEmpty(_songId))
+        {
+            PrefetchAdjacentCovers(_songId);
+        }
+
         if (!string.IsNullOrWhiteSpace(coverUrl))
         {
             if (!_coverCache.TryGetValue(coverUrl, out coverBytes))
             {
-                EnsureCoverDownloadedAsync(coverUrl);
+                var dlTask = EnsureCoverDownloadedAsync(coverUrl, notifyOnComplete: true);
+                if (!dlTask.IsCompleted)
+                {
+                    await Task.WhenAny(dlTask, Task.Delay(120)).ConfigureAwait(false);
+                }
+
+                if (dlTask.IsCompletedSuccessfully)
+                {
+                    coverBytes = dlTask.Result;
+                }
+                else if (!_coverCache.TryGetValue(coverUrl, out coverBytes))
+                {
+                    bool inFailCooldown = _coverFailCooldown.TryGetValue(coverUrl, out var cd) && DateTimeOffset.UtcNow < cd;
+                    isCoverPending = !dlTask.IsCompleted && !inFailCooldown;
+                }
             }
         }
 
@@ -243,7 +268,8 @@ public sealed partial class NetEaseElogService : IDisposable
             Duration: duration,
             UpdatedAt: now,
             CoverUrl: coverUrl,
-            CoverBytes: coverBytes);
+            CoverBytes: coverBytes,
+            IsCoverPending: coverBytes is null && isCoverPending);
     }
 
     /// <summary>用户点击播放/暂停后短暂显示乐观状态（2.5s），不篡改底层 elog 状态机，等待 elog 确认。</summary>
@@ -332,11 +358,16 @@ public sealed partial class NetEaseElogService : IDisposable
             }
 
             _playingListMap.Clear();
+            _playingListOrder.Clear();
             foreach (var item in listProp.EnumerateArray())
             {
                 var meta = ParseTrackMeta(item);
                 if (meta is not null && !string.IsNullOrEmpty(meta.SongId))
                 {
+                    if (!_playingListMap.ContainsKey(meta.SongId))
+                    {
+                        _playingListOrder.Add(meta.SongId);
+                    }
                     _playingListMap[meta.SongId] = meta;
                 }
             }
@@ -460,8 +491,9 @@ public sealed partial class NetEaseElogService : IDisposable
                 _track = meta;
                 if (!string.IsNullOrWhiteSpace(meta.CoverUrl))
                 {
-                    EnsureCoverDownloadedAsync(meta.CoverUrl);
+                    _ = EnsureCoverDownloadedAsync(meta.CoverUrl, notifyOnComplete: true);
                 }
+                PrefetchAdjacentCovers(meta.SongId);
 
                 bool startsPlaying = line.Contains("\"playOneTrackInPlayingList\"", StringComparison.Ordinal);
                 if (isNewSong)
@@ -503,6 +535,11 @@ public sealed partial class NetEaseElogService : IDisposable
                     {
                         _songId = sid;
                         _track = _playingListMap.TryGetValue(sid, out var m) ? m : null;
+                        if (!string.IsNullOrWhiteSpace(_track?.CoverUrl))
+                        {
+                            _ = EnsureCoverDownloadedAsync(_track.CoverUrl, notifyOnComplete: true);
+                        }
+                        PrefetchAdjacentCovers(sid);
                     }
                     _isPlaying = true;
                     _hasExplicitState = true;
@@ -695,41 +732,85 @@ public sealed partial class NetEaseElogService : IDisposable
             CoverUrl: coverUrl);
     }
 
-    private void EnsureCoverDownloadedAsync(string coverUrl)
+    private void PrefetchAdjacentCovers(string currentSongId)
     {
-        if (string.IsNullOrWhiteSpace(coverUrl) || _coverCache.ContainsKey(coverUrl)) return;
-        if (_coverFailCooldown.TryGetValue(coverUrl, out var retryAfter) && DateTimeOffset.UtcNow < retryAfter) return;
-        if (!_coverInFlight.TryAdd(coverUrl, 0)) return;
+        if (string.IsNullOrWhiteSpace(currentSongId) || _playingListOrder.Count <= 1) return;
+        int idx = _playingListOrder.FindIndex(id => string.Equals(id, currentSongId, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0) return;
 
-        _ = Task.Run(async () =>
+        int count = _playingListOrder.Count;
+        int[] offsets = [-1, 1, 2];
+        foreach (int off in offsets)
         {
-            try
+            int neighborIdx = (idx + off % count + count) % count;
+            var neighborId = _playingListOrder[neighborIdx];
+            if (_playingListMap.TryGetValue(neighborId, out var meta) &&
+                !string.IsNullOrWhiteSpace(meta.CoverUrl) &&
+                !_coverCache.ContainsKey(meta.CoverUrl))
             {
-                var normalized = coverUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                    ? "https://" + coverUrl["http://".Length..]
-                    : coverUrl;
-                var url = normalized.Contains('?') ? normalized : $"{normalized}?param=240y240";
-                var bytes = await _http.GetByteArrayAsync(url).ConfigureAwait(false);
-                if (bytes.Length > 0 && bytes.Length < 4 * 1024 * 1024)
+                _ = EnsureCoverDownloadedAsync(meta.CoverUrl, notifyOnComplete: false);
+            }
+        }
+    }
+
+    private Task<byte[]?> EnsureCoverDownloadedAsync(string coverUrl, bool notifyOnComplete)
+    {
+        if (string.IsNullOrWhiteSpace(coverUrl))
+        {
+            return Task.FromResult<byte[]?>(null);
+        }
+        if (_coverCache.TryGetValue(coverUrl, out var cached))
+        {
+            return Task.FromResult(cached);
+        }
+        if (_coverFailCooldown.TryGetValue(coverUrl, out var retryAfter) && DateTimeOffset.UtcNow < retryAfter)
+        {
+            return Task.FromResult<byte[]?>(null);
+        }
+
+        return _coverTasks.GetOrAdd(coverUrl, key => DownloadCoverCoreAsync(key, notifyOnComplete));
+    }
+
+    private async Task<byte[]?> DownloadCoverCoreAsync(string coverUrl, bool notifyOnComplete)
+    {
+        try
+        {
+            var normalized = coverUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                ? "https://" + coverUrl["http://".Length..]
+                : coverUrl;
+            var url = normalized.Contains('?') ? normalized : $"{normalized}?param=240y240";
+            var bytes = await _http.GetByteArrayAsync(url).ConfigureAwait(false);
+            if (bytes.Length > 0 && bytes.Length < 4 * 1024 * 1024)
+            {
+                _coverCache[coverUrl] = bytes;
+                _coverFailCooldown.TryRemove(coverUrl, out _);
+                if (notifyOnComplete || string.Equals(coverUrl, _track?.CoverUrl, StringComparison.OrdinalIgnoreCase))
                 {
-                    _coverCache[coverUrl] = bytes;
-                    _coverFailCooldown.TryRemove(coverUrl, out _);
+                    try { CoverDownloaded?.Invoke(); } catch { }
                 }
+                return bytes;
             }
-            catch (Exception ex)
+            return null;
+        }
+        catch (Exception ex)
+        {
+            bool firstOrExpired = !_coverFailCooldown.ContainsKey(coverUrl);
+            _coverFailCooldown[coverUrl] = DateTimeOffset.UtcNow.AddSeconds(45);
+            if (firstOrExpired)
             {
-                bool firstOrExpired = !_coverFailCooldown.ContainsKey(coverUrl);
-                _coverFailCooldown[coverUrl] = DateTimeOffset.UtcNow.AddSeconds(45);
-                if (firstOrExpired)
-                {
-                    _log($"网易云封面下载失败：{ex.Message}");
-                }
+                _log($"网易云封面下载失败：{ex.Message}");
             }
-            finally
+            if (string.Equals(coverUrl, _track?.CoverUrl, StringComparison.OrdinalIgnoreCase))
             {
-                _coverInFlight.TryRemove(coverUrl, out _);
+                // 下载失败时同样通知上层解除 IsCoverPending，及时回退到默认轮廓光而不悬停卡死
+                try { CoverDownloaded?.Invoke(); } catch { }
             }
-        });
+            return null;
+        }
+        finally
+        {
+            _coverTasks.TryRemove(coverUrl, out _);
+        }
     }
 
     public void Dispose() => _http.Dispose();

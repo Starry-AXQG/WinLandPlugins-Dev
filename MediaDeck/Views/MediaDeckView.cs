@@ -120,7 +120,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
     private bool _cursorGlowEnabled = true;
     private double _cursorGlowSize = 96.0;
     private double _cursorGlowOpacity = 0.30;
-    private double _contourReactivity = 0.50;
+    private double _contourReactivity = 1.50;
 
     // 封面提取的目标主色与当前平滑主色
     private Color _targetCoverLeft = Color.FromArgb(255, 56, 189, 248);
@@ -138,7 +138,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
     private double _slowMaster;
     private double _smoothLeft;
     private double _smoothRight;
-    private VisualEffectMode _visualMode = VisualEffectMode.AuroraWave;
+    private VisualEffectMode _visualMode = VisualEffectMode.AlbumContour;
     private bool _isPlaying;
     private bool _compactIsPlaying;
 
@@ -303,9 +303,16 @@ public sealed class MediaDeckView : UserControl, IMorphView
     private int _currentSelectedIndex = -1;
 
     // 缓存状态
+    private static readonly (Color Left, Color Center, Color Right) DefaultContourPalette =
+        (Color.FromArgb(255, 56, 189, 248), Color.FromArgb(255, 168, 85, 247), Color.FromArgb(255, 236, 72, 153));
+
     private byte[]? _lastCoverBytes;
     private byte[]? _lastCompactCoverBytes;
     private byte[]? _lastAppIconBytes;
+    private bool _compactAwaitingCover;
+    private bool _cardAwaitingCover;
+    private (Color Left, Color Center, Color Right) _compactResolvedPalette = DefaultContourPalette;
+    private (Color Left, Color Center, Color Right) _cardResolvedPalette = DefaultContourPalette;
     private int _coverLoadVer;
     private int _compactCoverLoadVer;
     private int _appIconLoadVer;
@@ -371,6 +378,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
         _auroraWaveLayer = new Grid
         {
             IsHitTestVisible = false,
+            Opacity = 0,
             Children = { _waveRibbon1, _waveRibbon2, _waveRibbon3 },
         };
 
@@ -401,7 +409,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
         _contourGlowLayer = new Grid
         {
             IsHitTestVisible = false,
-            Opacity = 0,
+            Opacity = 1,
             Children =
             {
                 _inwardCenterBeamHost,
@@ -1410,7 +1418,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
             _lastCompactTrackKey = "";
             SetCompactSingleLine("声枢 · 暂无媒体", isLyric: false);
             UpdateCompactQuietifyStatic();
-            UpdateCompactCoverImage(null);
+            UpdateCompactCoverImage(null, isCoverPending: false, force: false);
         }
         else
         {
@@ -1419,15 +1427,15 @@ public sealed class MediaDeckView : UserControl, IMorphView
             UpdateCompactQuietifyStatic();
             string compactTrackKey = $"{compact.Id}||{compact.Title}||{compact.Artist}";
             bool compactTrackChanged = !string.Equals(_lastCompactTrackKey, compactTrackKey, StringComparison.OrdinalIgnoreCase);
-            bool compactCoverChanged = !ReferenceEquals(compact.ThumbnailBytes, _lastCompactCoverBytes);
             _lastCompactTrackKey = compactTrackKey;
-            UpdateCompactCoverImage(compact.ThumbnailBytes, triggerPaletteIfCompact: (compactTrackChanged || compactCoverChanged) && _progress < 0.5);
+            UpdateCompactCoverImage(compact.ThumbnailBytes, compact.IsCoverPending, force: compactTrackChanged);
         }
 
         // 2) 展开卡片形态刷新：遵循卡片当前选中的实例
         if (current is null)
         {
             _currentInstanceId = null;
+            _lastTrackKey = "";
             _isPlaying = false;
             _currentSourceName = "媒体播放器";
             _currentDuration = TimeSpan.Zero;
@@ -1439,7 +1447,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
             _durationText.Text = "00:00";
             UpdateProgressVisual(0);
             ApplyCardLyrics(new LyricTriplet("", "声枢已就绪", "", false));
-            UpdateCoverImage(null);
+            UpdateCoverImage(null, isCoverPending: false, force: false);
             UpdateAppIconImage(null);
             RebuildInstanceDots(0, -1);
             CloseAlarmPopup(immediate: true);
@@ -1480,7 +1488,7 @@ public sealed class MediaDeckView : UserControl, IMorphView
         _currentSelectedIndex = selectedIndex;
         ApplyCardLyrics(lyrics);
 
-        UpdateCoverImage(current.ThumbnailBytes, force: instanceChanged || trackChanged);
+        UpdateCoverImage(current.ThumbnailBytes, current.IsCoverPending, force: instanceChanged || trackChanged);
         UpdateAppIconImage(current.AppIconBytes, force: instanceChanged);
         RebuildInstanceDots(totalCount, selectedIndex);
     }
@@ -3032,37 +3040,63 @@ public sealed class MediaDeckView : UserControl, IMorphView
 
     // ==================== 图像加载与专辑封面色彩提取 ====================
 
-    private async void UpdateCompactCoverImage(byte[]? bytes, bool triggerPaletteIfCompact = false)
+    private async void UpdateCompactCoverImage(byte[]? bytes, bool isCoverPending, bool force)
     {
-        if (!triggerPaletteIfCompact && ReferenceEquals(bytes, _lastCompactCoverBytes)) return;
-        _lastCompactCoverBytes = bytes;
-        int ver = ++_compactCoverLoadVer;
-
         if (bytes is null || bytes.Length == 0)
         {
+            if (!force && _lastCompactCoverBytes is null && (!_compactAwaitingCover || isCoverPending))
+            {
+                return;
+            }
+
+            _lastCompactCoverBytes = null;
+            ++_compactCoverLoadVer;
             _compactCoverHost.Background = null;
             _compactCoverFallback.Opacity = 1;
-            if (triggerPaletteIfCompact)
+
+            if (isCoverPending)
+            {
+                // 切歌首拍封面仍在异步加载中：暂缓兜底色波浪染色，等真封面到达后一次性染向目标色，彻底消除双重闪烁
+                _compactAwaitingCover = true;
+                return;
+            }
+
+            _compactAwaitingCover = false;
+            _compactResolvedPalette = DefaultContourPalette;
+            if (_progress < 0.5)
             {
                 BeginContourPaletteTransition(
-                    Color.FromArgb(255, 56, 189, 248),
-                    Color.FromArgb(255, 168, 85, 247),
-                    Color.FromArgb(255, 236, 72, 153),
+                    DefaultContourPalette.Left,
+                    DefaultContourPalette.Center,
+                    DefaultContourPalette.Right,
                     allowButtonOrigin: false);
             }
             return;
         }
 
+        if (!force && !_compactAwaitingCover && ReferenceEquals(bytes, _lastCompactCoverBytes))
+        {
+            return;
+        }
+
+        _lastCompactCoverBytes = bytes;
+        _compactAwaitingCover = false;
+        int ver = ++_compactCoverLoadVer;
+
         try
         {
-            var (bmp, palette) = await DecodeCenterCroppedCoverAsync(bytes, computePalette: triggerPaletteIfCompact);
+            var (bmp, palette) = await DecodeCenterCroppedCoverAsync(bytes, computePalette: true);
             if (ver != _compactCoverLoadVer) return;
             _compactCoverHost.Background = CreateCenterCropBrush(bmp);
             _compactCoverFallback.Opacity = 0;
 
-            if (triggerPaletteIfCompact && palette.HasValue && _progress < 0.5)
+            if (palette.HasValue)
             {
-                BeginContourPaletteTransition(palette.Value.Left, palette.Value.Center, palette.Value.Right, allowButtonOrigin: false);
+                _compactResolvedPalette = palette.Value;
+                if (_progress < 0.5)
+                {
+                    BeginContourPaletteTransition(palette.Value.Left, palette.Value.Center, palette.Value.Right, allowButtonOrigin: false);
+                }
             }
         }
         catch
@@ -3073,23 +3107,48 @@ public sealed class MediaDeckView : UserControl, IMorphView
         }
     }
 
-    private async void UpdateCoverImage(byte[]? bytes, bool force = false)
+    private async void UpdateCoverImage(byte[]? bytes, bool isCoverPending, bool force = false)
     {
-        if (!force && ReferenceEquals(bytes, _lastCoverBytes)) return;
-        _lastCoverBytes = bytes;
-        int ver = ++_coverLoadVer;
-
         if (bytes is null || bytes.Length == 0)
         {
+            if (!force && _lastCoverBytes is null && (!_cardAwaitingCover || isCoverPending))
+            {
+                return;
+            }
+
+            _lastCoverBytes = null;
+            ++_coverLoadVer;
             _coverHost.Background = null;
             _coverFallback.Opacity = 1;
-            BeginContourPaletteTransition(
-                Color.FromArgb(255, 56, 189, 248),
-                Color.FromArgb(255, 168, 85, 247),
-                Color.FromArgb(255, 236, 72, 153),
-                allowButtonOrigin: _progress >= 0.5);
+
+            if (isCoverPending)
+            {
+                // 保留上一首基底光与上/下一曲按钮扩散起点，等真封面到达再触发单次扩散染色
+                _cardAwaitingCover = true;
+                return;
+            }
+
+            _cardAwaitingCover = false;
+            _cardResolvedPalette = DefaultContourPalette;
+            if (_progress >= 0.5)
+            {
+                BeginContourPaletteTransition(
+                    DefaultContourPalette.Left,
+                    DefaultContourPalette.Center,
+                    DefaultContourPalette.Right,
+                    allowButtonOrigin: true);
+            }
             return;
         }
+
+        if (!force && !_cardAwaitingCover && ReferenceEquals(bytes, _lastCoverBytes))
+        {
+            return;
+        }
+
+        _lastCoverBytes = bytes;
+        _cardAwaitingCover = false;
+        int ver = ++_coverLoadVer;
 
         try
         {
@@ -3100,7 +3159,11 @@ public sealed class MediaDeckView : UserControl, IMorphView
 
             if (palette.HasValue)
             {
-                BeginContourPaletteTransition(palette.Value.Left, palette.Value.Center, palette.Value.Right, allowButtonOrigin: _progress >= 0.5);
+                _cardResolvedPalette = palette.Value;
+                if (_progress >= 0.5)
+                {
+                    BeginContourPaletteTransition(palette.Value.Left, palette.Value.Center, palette.Value.Right, allowButtonOrigin: true);
+                }
             }
         }
         catch
@@ -3356,6 +3419,15 @@ public sealed class MediaDeckView : UserControl, IMorphView
         _morphTarget = expanded ? 1d : 0d;
         _morphDuration = duration > TimeSpan.Zero ? duration : TimeSpan.FromMilliseconds(1);
         _morphStart = DateTimeOffset.UtcNow;
+
+        // 胶囊展示实例与展开选中实例不同时，变形过渡期间柔和对齐目标形态的封面色（不额外触发高光闪烁）
+        if (!(expanded ? _cardAwaitingCover : _compactAwaitingCover))
+        {
+            var pal = expanded ? _cardResolvedPalette : _compactResolvedPalette;
+            _targetCoverLeft = pal.Left;
+            _targetCoverCenter = pal.Center;
+            _targetCoverRight = pal.Right;
+        }
 
         if (_morphTimer is null)
         {

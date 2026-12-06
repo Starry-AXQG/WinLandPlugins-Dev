@@ -755,8 +755,10 @@ internal sealed class HwSensorsSettingsPage
             lines.Add($"GPU {tag}{g.Name}：D3D占用 {HwSensorsView.Fmt(g.LoadPct, "0")}%（核心 {HwSensorsView.Fmt(g.CoreLoadPct, "0")}%）| 功耗 {HwSensorsView.Fmt(g.PowerW, "0.0")}W | 温度 {HwSensorsView.Fmt(g.TempC, "0")}°C | 显存 {HwSensorsView.Fmt(g.VramLoadPct, "0")}%");
         }
 
+        var battRateStr = s.BatteryChargeW is { } cw ? $"，充电 {cw:0.0}W"
+            : (s.BatteryDischargeW is { } dw ? $"，放电 {dw:0.0}W" : "");
         lines.Add(s.HasBattery
-            ? $"电池：{HwSensorsView.Fmt(s.BatteryPercent, "0")}%，总功耗 {HwSensorsView.Fmt(s.TotalPowerW, "0.0")}W"
+            ? $"电池：{HwSensorsView.Fmt(s.BatteryPercent, "0")}%{battRateStr}，总功耗 {HwSensorsView.Fmt(s.TotalPowerW, "0.0")}W"
             : $"电源：交流供电，总功耗 {HwSensorsView.Fmt(s.TotalPowerW, "0.0")}W");
 
         if (s.Error is { } err) lines.Add($"错误：{err}");

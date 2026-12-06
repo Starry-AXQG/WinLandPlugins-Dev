@@ -736,11 +736,12 @@ public sealed class SensorService : IDisposable
         battery.Update();
         s.HasBattery = true;
 
-        double? designed = null, full = null, remaining = null, rate = null;
+        double? designed = null, full = null, remaining = null;
+        double? chargeRate = null, dischargeRate = null, genericRate = null;
 
         foreach (var sensor in battery.Sensors)
         {
-            if (sensor.Value is not { } value) continue;
+            if (sensor.Value is not { } value || float.IsNaN(value)) continue;
 
             switch (sensor.Name)
             {
@@ -750,7 +751,9 @@ public sealed class SensorService : IDisposable
                 case "Degradation Level": s.BatteryDegradationPct = value; break;
                 case "Charge Level": s.BatteryPercent = value; break;
                 case "Voltage": s.BatteryVoltageV = value; break;
-                case "Charge/Discharge Rate": rate = Math.Abs(value); break;
+                case "Charge Rate": chargeRate = Math.Abs(value); break;
+                case "Discharge Rate": dischargeRate = Math.Abs(value); break;
+                case "Charge/Discharge Rate": genericRate = Math.Abs(value); break;
             }
         }
 
@@ -762,12 +765,24 @@ public sealed class SensorService : IDisposable
 
         var rising = IsChargeLevelRising(s.BatteryPercent);
 
-        if (rate is > 0.1)
+        // LibreHardwareMonitor 会按内核电池状态把功率传感器动态命名为：
+        // 充电时 "Charge Rate"、放电时 "Discharge Rate"、仅静置时才叫 "Charge/Discharge Rate"
+        if (chargeRate is > 0.05)
         {
-            if (rising == true) s.BatteryChargeW = rate;
-            else if (rising == false) s.BatteryDischargeW = rate;
-            else if (s.IsCharging) s.BatteryChargeW = rate;
-            else if (!s.IsOnAc) s.BatteryDischargeW = rate;
+            s.BatteryChargeW = chargeRate;
+            s.IsCharging = true;
+        }
+        else if (dischargeRate is > 0.05)
+        {
+            s.BatteryDischargeW = dischargeRate;
+            s.IsCharging = false;
+        }
+        else if (genericRate is > 0.1)
+        {
+            if (rising == true) s.BatteryChargeW = genericRate;
+            else if (rising == false) s.BatteryDischargeW = genericRate;
+            else if (s.IsCharging) s.BatteryChargeW = genericRate;
+            else if (!s.IsOnAc) s.BatteryDischargeW = genericRate;
         }
 
         if (s.BatteryChargeW is > 0.5 && full is > 0 && remaining is > 0 && full > remaining)

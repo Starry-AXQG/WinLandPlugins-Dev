@@ -3,6 +3,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
 using HwSensors.Sensors;
@@ -273,12 +274,19 @@ public sealed class HwSensorsSpotlightView : UserControl
         // ============================================================
         var footer = new TextBlock
         {
-            Text = "数据说明：GPU 占用率优先取 WDDM D3D 引擎负载最大值（与 Windows 任务管理器一致）；核心负载取 GPU Core 传感器读数；CPU 功耗与温度优先通过 PawnIO 驱动直读 CPU 传感器（需管理员权限），不可用时自动回退至免管理员 RAPL / ACPI 通道；多显卡设备在此面板全部展示，卡片态仅显示设置中指定的主显卡。",
             FontSize = 11,
             TextWrapping = TextWrapping.Wrap,
             Foreground = _faintBrush,
             Margin = new Thickness(2, 2, 2, 0),
         };
+        footer.Inlines.Add(new Run { Text = "数据说明：" });
+        var docLink = new Hyperlink
+        {
+            NavigateUri = new Uri("https://github.com/Starry-AXQG/WinLandPlugins-Dev/blob/main/hw-sensors/README.md#%E6%95%B0%E6%8D%AE%E6%9D%A5%E6%BA%90"),
+            FontWeight = FontWeights.Bold,
+        };
+        docLink.Inlines.Add(new Run { Text = "点此跳转" });
+        footer.Inlines.Add(docLink);
 
         var contentStack = new StackPanel
         {

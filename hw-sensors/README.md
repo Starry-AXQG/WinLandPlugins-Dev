@@ -54,20 +54,20 @@
 
 ## 数据来源
 
-灵动岛宿主运行于普通用户权限，本插件全程走**免管理员、免驱动安装通道**：
+本插件可全程走**免管理员、免驱动安装通道**：
 
-| 指标 | 数据源与算法说明 |
-| --- | --- |
-| CPU 名称 / 占用率 | LibreHardwareMonitor（WMI 性能计数器） |
-| CPU 封装功耗 | Windows PDH `\Energy Meter(*)\Power`（RAPL 能耗计数器） |
-| CPU 温度 | Windows PDH `\Thermal Zone Information(*)\High Precision Temperature`（ACPI 热区） |
-| 内存占用 / 容量 | LibreHardwareMonitor 物理内存组（`/ram`） |
-| 多 GPU 占用率 | LibreHardwareMonitor WDDM `D3D *` 引擎负载最大值（与 Windows 任务管理器算法对齐，无 D3D 传感器时回退 `GPU Core`） |
-| 多 GPU 温度 / 热点 / 功耗 / 显存 | LibreHardwareMonitor（NVAPI / ADL / Intel 接口，核显温度自动回退至 `GPU VR SoC`） |
-| 网卡上传 / 下载速率 | `.NET NetworkInterface` 字节增量（自动过滤虚拟隧道与重复 WFP/QoS 过滤驱动） |
-| 电池容量 / 损耗 / 电压 / 充放功率 | LibreHardwareMonitor 电池组 + `kernel32 GetSystemPowerStatus` |
+| 指标 | 数据源与算法说明 | 备注 |
+| --- | --- | --- |
+| CPU 名称 / 占用率 | LibreHardwareMonitor（WMI 性能计数器） | 免管理员直接读取整颗 CPU 总占用率 |
+| CPU 封装功耗 | LibreHardwareMonitor `Package` / Windows PDH `\Energy Meter(*)\Power` | 优先通过 PawnIO 直读传感器（需管理员权限），不可用时自动回退至免管理员 RAPL 通道 |
+| CPU 温度 | LibreHardwareMonitor `Tctl/Tdie` / `CPU Package` 或 Windows PDH `\Thermal Zone Information(*)` | 优先通过 PawnIO 直读 CPU 精确结温（需管理员权限），不可用时自动回退至免管理员 ACPI 热区 |
+| 内存占用 / 容量 | LibreHardwareMonitor 物理内存组（`/ram`） | 仅统计物理内存，排除页面文件虚拟内存 |
+| 多 GPU 占用率 | LibreHardwareMonitor WDDM `D3D *` 引擎负载最大值 | 与 Windows 任务管理器一致，无 D3D 传感器时回退 `GPU Core`；聚光卡中的「核心负载」取 `GPU Core` 传感器读数供对照 |
+| 多 GPU 温度 / 热点 / 功耗 / 显存 | LibreHardwareMonitor（NVAPI / ADL / Intel 接口） | 聚光大卡片展示全部检测到的显卡，悬停小卡片仅显示设置中指定的主显卡；显存占用率优先按 `已用 / 总量` 计算，核显温度自动回退 `GPU VR SoC` |
+| 网卡上传 / 下载速率 | `.NET NetworkInterface` 字节增量 | 自动过滤虚拟隧道、Wi-Fi Direct 与重复 WFP/QoS 过滤驱动，防止流量叠加 |
+| 电池容量 / 损耗 / 电压 / 充放功率 | LibreHardwareMonitor 电池组 + `kernel32 GetSystemPowerStatus` | 动态识别 `Charge Rate` / `Discharge Rate` 实测充放电功率并估算充满时间；台式机无电池自动隐藏 |
 
-> **关于台式机 CPU 温度**：普通权限下插件用主板 ACPI 热区作为免驱动兜底，但部分台式机主板 BIOS 不暴露 ACPI 热区。可在插件设置页底部的「台式机 CPU 温度与驱动状态」卡片中**一键安装微软签名的开源驱动 PawnIO**，再以管理员身份重启 WinIsland（或在 WinIsland「通用」设置开启「管理员权限自启动」），即可直接读取精确 CPU 结温（AMD `Tctl/Tdie` / Intel `CPU Package`）。不需要时可随时在设置页**一键卸载 PawnIO** 恢复原状。
+> **关于台式机 CPU 温度**：普通权限下插件用主板 ACPI 热区作为免驱动兜底，但部分台式机主板 BIOS 不暴露 ACPI 热区。可在插件设置页底部的「台式机 CPU 温度与驱动状态」卡片中**一键安装微软签名的开源驱动 PawnIO**，再以管理员身份重启 WinIsland（或在 WinIsland「通用」设置开启「管理员权限自启动」），即可直接读取精确 CPU 结温（AMD `Tctl/Tdie` / Intel `CPU Package`）。不需要时可随时在设置页**一键卸载 PawnIO** 恢复原状。若已经可以正常获取到CPU温度，则可以放心无视本条信息。
 
 **整机总功耗计算方式**：
 - **电池供电时**：直接采用电池放电功率（实测值）。

@@ -344,7 +344,7 @@ public sealed class HwSensorsView : UserControl, IMorphView
             warn: s.VramLoadPct is >= 92);
 
         var batteryText = s.HasBattery && s.BatteryPercent is { } bp
-            ? $"{bp:0}%" + (s.IsCharging ? " ⚡" : string.Empty)
+            ? (s.IsCharging ? $"⚡ {bp:0}%" : $"{bp:0}%")
             : (s.IsOnAc ? "交流" : "——");
         var totalText = s.TotalPowerW is { } tp ? $"{tp:0}W" : "——";
         _powerTile.Update(batteryText, totalText);

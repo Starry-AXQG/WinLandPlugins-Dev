@@ -285,13 +285,18 @@ internal static class PolicyConfigInterop
 
     // ---- 全局媒体按键 & 定向播放器控制 ----
 
+    private const uint WM_HOTKEY = 0x0312;
+    private const uint MOD_ALT = 0x0001;
+    private const uint MOD_CONTROL = 0x0002;
     private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const byte VK_CONTROL = 0x11;
     private const byte VK_MENU = 0x12; // Alt
+    private const byte VK_SPACE = 0x20;
     private const byte VK_LEFT = 0x25;
     private const byte VK_RIGHT = 0x27;
     private const byte VK_P = 0x50;
+    private const byte VK_F5 = 0x74;
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
@@ -301,6 +306,9 @@ internal static class PolicyConfigInterop
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort GlobalFindAtomW(string lpString);
 
     public static void SendMediaKey(byte vk)
     {
@@ -321,15 +329,23 @@ internal static class PolicyConfigInterop
 
     /// <summary>
     /// 控制非 SMTC 兜底播放器：
-    ///   - 网易云音乐（cloudmusic）若收到未处理的 WM_APPCOMMAND，会由 DefWindowProc 转发给系统 Shell Hook (HSHELL_APPCOMMAND)，
-    ///     从而错误唤醒当前活跃的 SMTC 播放器（如 QQ 音乐）！
-    ///   - 因此对网易云直接触发其内置全局热键（Ctrl+Alt+P 播放/暂停，Ctrl+Alt+Left/Right 上/下一首），由系统 RegisterHotKey
-    ///     直接路由给网易云，绝不触发 QQ 音乐。
+    ///   - 网易云音乐（cloudmusic 3.x）存在两个系统级陷阱：
+    ///     1) 其 BrowserHost::OnAppCommand 会将 bHandled 置为 FALSE，导致 DefWindowProc 把 WM_APPCOMMAND 转发给系统 Shell Hook，错误唤醒 QQ 音乐 / Spotify；
+    ///     2) 其默认全局热键 Ctrl+Alt+P 极易与其他软件（如 QQ 音乐等）冲突并在启动时报 Win32 1409 (ERROR_HOTKEY_ALREADY_REGISTERED)，导致模拟 Ctrl+Alt+P 失效。
+    ///   - 网易云 hotkey_impl.cpp 在初始化时会通过 GlobalAddAtomW 注册固定命名的热键原子（含不经 RegisterHotKey、永不报 1409 冲突的 *_local 原子，
+    ///     以及多媒体键 play_pause_3_global 等），并由 OrpheusBrowserHost 窗口的 WM_HOTKEY (0x0312) 直接分发至内部 HotKeyManager。
+    ///   - 因此优先查询网易云已注册的真实 GlobalAtom 并向 OrpheusBrowserHost 定向投递 WM_HOTKEY（不走全局键盘、零焦点抢占、不受 1409 热键占用与全局热键开关影响、绝不误触其他播放器）；
+    ///     仅在未来版本移除该原子机制时才回退模拟全局快捷键。
     /// </summary>
     public static bool ControlFallbackPlayer(string processName, int processId, int appCommand)
     {
         if (processName.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase))
         {
+            if (TryDispatchNetEaseHotkeyAtom(appCommand))
+            {
+                return true;
+            }
+
             switch (appCommand)
             {
                 case APPCOMMAND_MEDIA_PLAY_PAUSE:
@@ -350,6 +366,78 @@ internal static class PolicyConfigInterop
 
         IntPtr lParam = (IntPtr)(appCommand << 16);
         return PostMessage(hwnd, WM_APPCOMMAND, hwnd, lParam);
+    }
+
+    private static bool TryDispatchNetEaseHotkeyAtom(int appCommand)
+    {
+        IntPtr orpheusHwnd = FindNetEaseBrowserHostWindow();
+        if (orpheusHwnd == IntPtr.Zero) return false;
+
+        ReadOnlySpan<(string AtomName, uint Modifiers, uint Vk)> candidates = appCommand switch
+        {
+            APPCOMMAND_MEDIA_PLAY_PAUSE =>
+            [
+                ("play_pause_global", MOD_CONTROL | MOD_ALT, VK_P),
+                ("play_pause_3_global", 0, VK_MEDIA_PLAY_PAUSE),
+                ("play_pause_local", MOD_CONTROL, VK_P),
+                ("play_pause_1_local", 0, VK_F5),
+                ("play_pause_2_local", 0, VK_SPACE),
+            ],
+            APPCOMMAND_MEDIA_PREVIOUSTRACK =>
+            [
+                ("prev_global", MOD_CONTROL | MOD_ALT, VK_LEFT),
+                ("prev_1_global", 0, VK_MEDIA_PREV_TRACK),
+                ("prev_local", MOD_CONTROL, VK_LEFT),
+            ],
+            APPCOMMAND_MEDIA_NEXTTRACK =>
+            [
+                ("next_global", MOD_CONTROL | MOD_ALT, VK_RIGHT),
+                ("next_1_global", 0, VK_MEDIA_NEXT_TRACK),
+                ("next_local", MOD_CONTROL, VK_RIGHT),
+            ],
+            _ => [],
+        };
+
+        foreach (var (atomName, mods, vk) in candidates)
+        {
+            ushort atom = GlobalFindAtomW(atomName);
+            if (atom == 0) continue;
+
+            nint lParam = (nint)(((int)vk << 16) | (int)mods);
+            if (PostMessage(orpheusHwnd, WM_HOTKEY, (IntPtr)atom, lParam))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IntPtr FindNetEaseBrowserHostWindow()
+    {
+        IntPtr bestTitled = IntPtr.Zero;
+        IntPtr firstAny = IntPtr.Zero;
+
+        EnumWindows((hWnd, _) =>
+        {
+            var cls = GetWindowClassName(hWnd);
+            if (!cls.Equals("OrpheusBrowserHost", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (firstAny == IntPtr.Zero) firstAny = hWnd;
+            if (GetWindow(hWnd, GW_OWNER) == IntPtr.Zero && !string.IsNullOrWhiteSpace(GetWindowTitle(hWnd)))
+            {
+                bestTitled = hWnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        if (bestTitled != IntPtr.Zero) return bestTitled;
+        if (firstAny != IntPtr.Zero) return firstAny;
+        return FindWindow("OrpheusBrowserHost", null);
     }
 
     // ---- 激活来源程序窗口 → 闪烁任务栏图标 → 再次点击最小化 ----
